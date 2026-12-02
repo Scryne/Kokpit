@@ -24,6 +24,7 @@
     "kisayol": "pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/kisayol.ps1",
     "design:lint": "npx -p @google/design.md designmd lint DESIGN.md",
     "test:kanca": "node scripts/test-kanca.cjs",
+    "test:cekirdek": "node scripts/test-cekirdek.cjs",
     "test:night": "node scripts/test-night.cjs",
     "test:night-guard": "node scripts/test-night-guard.cjs",
     "e2e:kanca": "node scripts/e2e-kanca.cjs"

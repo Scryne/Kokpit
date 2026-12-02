@@ -1,23 +1,14 @@
 const { app, BrowserWindow, Menu, dialog, globalShortcut, ipcMain, nativeTheme, powerSaveBlocker, screen, session, shell } = require('electron');
-const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { DEV_URL, DEV_PORT, KOKPIT_DIZIN } = require('./config.cjs');
 const { log, logHata } = require('./log.cjs');
-const { durumOku } = require('./durum.cjs');
 const ptyKopru = require('./pty-kopru.cjs');
 const uretim = require('./uretim-protokolu.cjs');
 const ayarlar = require('./ayarlar.cjs');
 const defter = require('./defter.cjs');
-const beyin = require('./beyin.cjs');
-const inboxNotu = require('./not.cjs');
-const geriDoldurma = require('./doldur.cjs');
 const kanca = require('./kanca.cjs');
-const komutlar = require('./komutlar.cjs');
-const calistir = require('./calistir.cjs');
 const { createNightHost } = require('./night-host.cjs');
-const okuyucu = require('./vault-okuyucu.cjs');
-const saglayici = require('./saglayici.cjs');
 
 // Windows bildirimleri (toast) bir AppUserModelID ister; paketlenmemis uygulamada bu
 // verilmezse bildirim sessizce hic gorunmez.
@@ -65,6 +56,50 @@ const nightHost = createNightHost({
   send: (kanal, veri) => {
     if (pencere) pencere.webContents.send(kanal, veri);
   },
+});
+
+// Cekirdek: Electron'dan bagimsiz is mantigi (bkz. cekirdek.cjs). Buradaki `kabuk` nesnesi
+// masaustune ozgu adimlari karsilar; `yayin` renderer'a iter.
+const cekirdek = require('./cekirdek.cjs').olustur({
+  yayin: (kanal, ...veri) => {
+    if (pencere) pencere.webContents.send(kanal, ...veri);
+  },
+  kabuk: {
+    pencereVar: () => Boolean(pencere),
+    pencereOdakla: () => pencereyiOneGetir(),
+    onaySor: async (secenek) => {
+      const { response } = await dialog.showMessageBox(pencere, {
+        type: 'warning',
+        title: String(secenek.baslik || 'Kokpit'),
+        message: String(secenek.mesaj || ''),
+        detail: secenek.ayrinti ? String(secenek.ayrinti) : undefined,
+        buttons: [String(secenek.onayla || 'Devam'), 'Vazgeç'],
+        defaultId: 1,
+        cancelId: 1,
+        noLink: true,
+      });
+      return response === 0;
+    },
+    secimSor: async (secenek, dugmeler) => {
+      const { response } = await dialog.showMessageBox(pencere, {
+        type: 'warning',
+        title: String(secenek.baslik || 'Kokpit'),
+        message: String(secenek.mesaj || ''),
+        detail: secenek.ayrinti ? String(secenek.ayrinti) : undefined,
+        buttons: dugmeler,
+        defaultId: 0,
+        cancelId: dugmeler.length - 1,
+        noLink: true,
+      });
+      return response;
+    },
+    disLinkAc: (url) => shell.openExternal(url),
+    klasorAc: async (yol) => (await shell.openPath(yol)) || null,
+    dosyaAc: async (yol) => (await shell.openPath(yol)) || null,
+  },
+  log,
+  kapaniyorMu: () => uygulamaKapaniyor,
+  gece: nightHost,
 });
 
 /** Onceki calismadan kalan pencere konumu; ekran disinda kaldiysa yok sayilir. */
@@ -219,7 +254,16 @@ function pencereKur() {
   });
 }
 
-ipcMain.handle('durum:getir', async () => durumOku());
+// Cekirdek kanallari: tek yonluler ipcMain.on (renderer `send`), digerleri ipcMain.handle.
+for (const ad of cekirdek.adlar) {
+  if (cekirdek.tekYonlu.has(ad)) {
+    ipcMain.on(ad, (_e, ...a) => {
+      cekirdek.cagir(ad, ...a).catch((e) => logHata(ad, e));
+    });
+  } else {
+    ipcMain.handle(ad, (_e, ...a) => cekirdek.cagir(ad, ...a));
+  }
+}
 ipcMain.handle('pty:bilgi', async () => {
   try {
     // Kanca koprusu once hazir olmali: PTY sunucusu claude'u onun ayar dosyasiyla acar.
@@ -231,87 +275,14 @@ ipcMain.handle('pty:bilgi', async () => {
     return { hata: e.message };
   }
 });
-ipcMain.handle('klasor:ac', async (_e, yol) => {
-  if (typeof yol !== 'string' || !yol) return false;
-  // Yalniz klasor: shell.openPath bir .exe/.bat yolunu CALISTIRIR. Renderer'dan gelen yol
-  // bu kapidan bir dosya olarak gecmez.
-  try {
-    if (!fs.statSync(yol).isDirectory()) throw new Error('klasor degil');
-  } catch (e) {
-    log(`klasor acma reddedildi (${yol}): ${e.message}`);
-    return false;
-  }
-  const hata = await shell.openPath(yol);
-  if (hata) log(`klasor acilamadi (${yol}): ${hata}`);
-  return !hata;
-});
-// Terminaldeki link: yalniz http(s). Baska sema (file:, javascript:) tarayiciya gitmez.
-ipcMain.handle('link:ac', async (_e, url) => {
-  if (typeof url !== 'string') return false;
-  let u;
-  try { u = new URL(url); } catch { return false; }
-  if (u.protocol !== 'http:' && u.protocol !== 'https:') {
-    log('link reddedildi: ' + url.slice(0, 80));
-    return false;
-  }
-  await shell.openExternal(u.toString());
-  return true;
-});
 function pencereyiOneGetir() {
   if (!pencere) return;
   if (pencere.isMinimized()) pencere.restore();
   pencere.show();
   pencere.focus();
 }
-ipcMain.handle('pencere:odakla', pencereyiOneGetir);
 // Ikinci `kokpit` calistirildi (tek ornek kilidi): mevcut pencere one gelir.
 app.on('second-instance', pencereyiOneGetir);
-// Yerel onay diyalogu. Renderer window.confirm kullanmaz: Electron'da odak ve
-// erisilebilirlik acisindan sistem diyalogu daha dogru.
-ipcMain.handle('onay:sor', async (_e, secenek) => {
-  if (!pencere || !secenek || typeof secenek !== 'object') return false;
-  const { response } = await dialog.showMessageBox(pencere, {
-    type: 'warning',
-    title: String(secenek.baslik || 'Kokpit'),
-    message: String(secenek.mesaj || ''),
-    detail: secenek.ayrinti ? String(secenek.ayrinti) : undefined,
-    buttons: [String(secenek.onayla || 'Devam'), 'Vazgeç'],
-    defaultId: 1,
-    cancelId: 1,
-    noLink: true,
-  });
-  return response === 0;
-});
-// Cok secenekli diyalog (guvenli kapat / zorla kapat / vazgec). Son dugme her zaman iptal;
-// secilen dugmenin sirasini doner.
-// TEST SEAM: yerel diyalog CDP'den tiklanamaz. Yalniz test kosucusu (KOKPIT_TEST_KABUK=1)
-// KOKPIT_TEST_SECIM ile cevabi onceden verebilir; normal calismada hic okunmaz.
-const TEST_SECIM =
-  process.env.KOKPIT_TEST_KABUK === '1' && process.env.KOKPIT_TEST_SECIM !== undefined
-    ? Number(process.env.KOKPIT_TEST_SECIM)
-    : null;
-ipcMain.handle('secim:sor', async (_e, secenek) => {
-  if (!pencere || !secenek || typeof secenek !== 'object') return -1;
-  const dugmeler = Array.isArray(secenek.dugmeler)
-    ? secenek.dugmeler.slice(0, 4).map((d) => String(d))
-    : [];
-  if (dugmeler.length < 2) return -1;
-  if (TEST_SECIM !== null) {
-    log('test: secim diyalogu atlandi -> ' + dugmeler[TEST_SECIM]);
-    return TEST_SECIM;
-  }
-  const { response } = await dialog.showMessageBox(pencere, {
-    type: 'warning',
-    title: String(secenek.baslik || 'Kokpit'),
-    message: String(secenek.mesaj || ''),
-    detail: secenek.ayrinti ? String(secenek.ayrinti) : undefined,
-    buttons: dugmeler,
-    defaultId: 0,
-    cancelId: dugmeler.length - 1,
-    noLink: true,
-  });
-  return response;
-});
 ipcMain.on('kapanis:alindi', () => {
   clearTimeout(kapanisZamanlayici);
   kapanisZamanlayici = null;
@@ -324,76 +295,7 @@ ipcMain.on('kapanis:onay', () => {
   kapanisOnaylandi = true;
   if (pencere) pencere.close();
 });
-// Oturum defteri (Kokpit'in kendi verisi; bkz. defter.cjs).
-const DEFTER_SEBEP = new Set(['kullanici', 'kabuk']);
-// Bu calismada defterde acik olan sekmeler -> defterdeki son claude kimligi (yoksa null).
-// Kimlik olayi yalniz bunlara yazilir (servis bolmesi, kapanmis sekme defter disi) ve
-// acilistaki --session-id ile ayni kimlik ikinci kez yazilmaz.
-const defterAcik = new Map();
 const UUID_GECERLI = /^[0-9a-f-]{36}$/i;
-ipcMain.on('defter:olay', (_e, o) => {
-  if (!o || typeof o !== 'object' || typeof o.id !== 'string') return;
-  if (o.olay === 'acildi' && typeof o.ad === 'string' && typeof o.yol === 'string') {
-    // claude oturum kimligi (uuid): geri yukleme / surdurme tam o konusmayi acar.
-    const claude = typeof o.claude === 'string' && UUID_GECERLI.test(o.claude) ? o.claude : undefined;
-    defter.ekle({ olay: 'acildi', id: o.id, ad: o.ad, yol: o.yol, ...(claude ? { claude } : {}) });
-    defterAcik.set(o.id, claude ?? null);
-  } else if (o.olay === 'kapandi') {
-    if (uygulamaKapaniyor && o.sebep === 'kabuk') return;
-    // Kanca koprusunun tuttugu oturum ozeti (tur, arac, dosya, +/-) defterde kalir.
-    const ozet = kanca.ozet(o.id);
-    defter.ekle({
-      olay: 'kapandi',
-      id: o.id,
-      kod: Number.isInteger(o.kod) ? o.kod : null,
-      sebep: DEFTER_SEBEP.has(o.sebep) ? o.sebep : 'kullanici',
-      ...(ozet ? { ozet } : {}),
-    });
-    defterAcik.delete(o.id);
-    kanca.unut(o.id);
-    nightHost.closed(o.id);
-  }
-});
-/**
- * Kanca koprusu sekmenin claude kimliginin degistigini gordu (/clear ayni surecte yeni uuid
- * acar, olculdu 2026-10-05). Deftere yazilmazsa geri yukleme ve Surdur /clear oncesini acar.
- */
-function kimlikDegisti(id, claude) {
-  if (typeof id !== 'string' || typeof claude !== 'string' || !UUID_GECERLI.test(claude)) return;
-  if (defterAcik.has(id) && defterAcik.get(id) !== claude) {
-    defter.ekle({ olay: 'kimlik', id, claude });
-    defterAcik.set(id, claude);
-  }
-  if (pencere) pencere.webContents.send('oturum:kimlik', { id, claude });
-  nightHost.identity(id, claude);
-}
-let oncekilerVerildi = false;
-ipcMain.handle('defter:oncekiler', () => {
-  // Bir kez: ayni calismada ikinci sorgu bos doner (StrictMode cift effect'i dahil).
-  if (oncekilerVerildi) return [];
-  oncekilerVerildi = true;
-  // Gece sekmeleri seritte teklif edilmez: night:resume onlari kendiliginden acar.
-  const gece = nightHost.resumeIds();
-  const liste = defter.oncekiAcikOturumlar().filter((o) => !gece.has(o.id));
-  if (liste.length > 0) log('onceki calismadan acik kalan oturum: ' + liste.map((o) => o.ad).join(', '));
-  return liste;
-});
-ipcMain.handle('defter:sonlar', () => {
-  // Her son oturuma "beyne dustu mu" eklenir (transcript + flush durumu, salt okuma).
-  const sonlar = defter.sonOturumlar();
-  for (const [yol, k] of Object.entries(sonlar)) {
-    try {
-      k.beyin = beyin.oturumBeyinDurumu(yol, k.baslangic, k.claude);
-      // "Surdur" yalniz konusma diskte varsa: claude ilk mesajdan once kapandiysa yoktur.
-      k.surdurulebilir = beyin.transcriptVar(yol, k.claude);
-    } catch (e) {
-      log('beyin durumu okunamadi (' + yol + '): ' + e.message);
-      k.beyin = 'yok';
-      k.surdurulebilir = false;
-    }
-  }
-  return sonlar;
-});
 // Gece gorevi: isaret (Scryne'in acik eylemi), iptal ve yeniden baslatma sonrasi geri acilis.
 ipcMain.on('night:toggle', (_e, x) => {
   if (!x || typeof x.id !== 'string' || !/^[\w.-]{1,160}$/.test(x.id)) return;
@@ -408,67 +310,6 @@ ipcMain.handle('night:resume', () => {
   const kayitlar = new Map(defter.oturumlar().map((k) => [k.id, k]));
   return nightHost.takeResume((id) => kayitlar.get(id));
 });
-// Kanca koprusu: oturum etkinligi, limitler, statusline baglami. Ilk yukleme icin anlik.
-ipcMain.handle('etkinlik:anlik', async () => {
-  await kanca.baslat().catch(() => {});
-  return kanca.anlik();
-});
-// Calistir tarifi (~/.kokpit/calistir.json + package.json; bkz. calistir.cjs).
-ipcMain.handle('calistir:tarif', (_e, yol) => calistir.tarif(yol));
-ipcMain.handle('calistir:kaydet', (_e, yol, komut) => calistir.kaydet(yol, komut));
-// Hizli komutlar (~/.kokpit/komutlar.json, Kokpit'in kendi verisi). Duzenleme dosyayi
-// varsayilan uygulamada acar; yol sabit, renderer'dan yol alinmaz.
-ipcMain.handle('komutlar:getir', () => komutlar.oku());
-ipcMain.handle('komutlar:duzenle', async () => {
-  komutlar.oku(); // yoksa varsayilanlarla olusur
-  const hata = await shell.openPath(komutlar.DOSYA);
-  if (hata) log('komutlar.json acilamadi: ' + hata);
-  return !hata;
-});
-// Acik oturumlarin bağlam buyuklugu (transcript'in sonu, salt okuma).
-ipcMain.handle('oturum:baglam', (_e, liste) => {
-  const sonuc = {};
-  if (!Array.isArray(liste)) return sonuc;
-  for (const o of liste.slice(0, 24)) {
-    if (!o || typeof o.id !== 'string' || typeof o.yol !== 'string' || !Number.isFinite(o.baslangic)) continue;
-    try {
-      sonuc[o.id] = beyin.oturumBaglami(o.yol, o.baslangic, typeof o.claude === 'string' ? o.claude : undefined);
-    } catch (e) {
-      log('bağlam okunamadi (' + o.yol + '): ' + e.message);
-      sonuc[o.id] = null;
-    }
-  }
-  return sonuc;
-});
-// Beyne dusmemis tek oturumu vault'un kendi betigiyle doldurur (bkz. doldur.cjs).
-ipcMain.handle('beyin:doldur', (_e, session, proje) => geriDoldurma.doldur(session, proje));
-// Vault'a TEK yazma: Inbox notu (bkz. not.cjs). Sona ekleme, ustune yazma yok.
-ipcMain.handle('not:ekle', (_e, metin, kaynak) =>
-  inboxNotu.ekle(metin, typeof kaynak === 'string' ? kaynak.slice(0, 60) : null)
-);
-// Okuma sayfasi (v2.9): vault'un dar kesimini SALT okur (bkz. vault-okuyucu.cjs).
-ipcMain.handle('vault:liste', (_e, bolum) => okuyucu.liste(String(bolum)));
-ipcMain.handle('vault:akis', (_e, n) => okuyucu.akis(n));
-ipcMain.handle('vault:oku', (_e, yol) => okuyucu.oku(yol));
-ipcMain.handle('vault:cozumle', (_e, hedef, kaynak) => okuyucu.cozumle(hedef, kaynak));
-ipcMain.handle('vault:projeler', () => okuyucu.projeOzetleri());
-ipcMain.handle('vault:okundu', (_e, yol, mtime) => okuyucu.okundu(yol, mtime));
-ipcMain.handle('vault:hepsi-okundu', () => okuyucu.hepsiOkundu());
-ipcMain.handle('vault:okunmamis', () => okuyucu.okunmamisSayisi());
-ipcMain.handle('vault:tazele', () => okuyucu.tazele());
-function ayarCevabi(a) {
-  return {
-    kenarAcik: a.kenarAcik,
-    yaziBoyutu: a.yaziBoyutu,
-    arsivAcik: a.arsivAcik,
-    okumaTema: a.okumaTema === 'acik' ? 'acik' : 'koyu',
-  };
-}
-ipcMain.handle('ayar:getir', () => ayarCevabi(ayarlar.oku()));
-ipcMain.handle('ayar:kaydet', (_e, yama) => ayarCevabi(ayarlar.yaz(ayarlar.rendererYamasi(yama))));
-// Model saglayicisi (~/.kokpit/saglayici.json): anahtar renderer'a donmez, yalniz var/yok.
-ipcMain.handle('saglayici:getir', () => saglayici.gorunum());
-ipcMain.handle('saglayici:kaydet', (_e, yama) => saglayici.kaydet(yama));
 
 // Content-Security-Policy tek kaynaktan. Dev'de Vite'in HMR'i inline script ve ws
 // istiyor; uretimde hicbiri gerekmiyor.
@@ -502,20 +343,8 @@ app.whenReady().then(() => {
   cspKur();
   nightHost.boot(process.argv);
   if (!DEV) uretim.protokolKur(path.join(__dirname, '..', 'dist'), CSP);
-  // Kanca koprusu erken: olaylar ana pencereye yayinlanir.
-  kanca
-    .baslat({
-      yayin: (a) => {
-        if (pencere) pencere.webContents.send('etkinlik:anlik', a);
-      },
-      sinyal: (id, sinyal, durum) => {
-        // Durum sinyalle birlikte gider: yayin 80 ms kisiliyor, bildirim metni bayat olmasin.
-        if (pencere) pencere.webContents.send('etkinlik:sinyal', { id, sinyal, durum });
-      },
-      kimlik: kimlikDegisti,
-      hook: nightHost.hook,
-    })
-    .catch((e) => logHata('kanca baslatilamadi', e));
+  // Cekirdek kurulumu: kanca koprusu erken acilir, olaylar ana pencereye yayinlanir.
+  cekirdek.baslat();
   pencereKur();
   // Genel kisayol: Kokpit arka plandayken de Inbox notu. Ctrl+Alt+Shift+N secildi:
   // Turkce klavyede Ctrl+Alt = AltGr, AltGr+harf karakter yazar; uc degistirici cakismaz.
@@ -563,7 +392,7 @@ app.on('before-quit', (olay) => {
     return;
   }
   ptyKopru.durdur();
-  kanca.durdur();
+  cekirdek.kapat();
 });
 app.on('will-quit', () => globalShortcut.unregisterAll());
 app.on('window-all-closed', () => { log('tum pencereler kapandi, cikiliyor'); app.quit(); });
