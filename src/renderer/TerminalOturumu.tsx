@@ -625,6 +625,64 @@ export default function TerminalOturumu({
     else t.removeAttribute('inputmode');
   }, [dar]);
 
+  // Dar ekran: dikey parmak surukleme = tekerlek. xterm dokunmatik kaydirmayi kendisi yapmaz; tekerlek
+  // olayini ise hem normal ekranda (gecmis) hem fare raporlama aciksa (alternatif ekran, uygulamaya
+  // tekerlek dizisi) kendisi isler. Yatay surukleme ve dokunup birakma (tap) degismez.
+  useEffect(() => {
+    const kutu = kutuRef.current;
+    if (!dar || !kutu) return;
+    let y0 = 0;
+    let x0 = 0;
+    let son = 0;
+    let yon: 'dikey' | 'yatay' | null = null;
+    // Dinleyici belgede (yakalama): xterm kendi alt agacinda olayi yutabilir; hedef bu terminalin
+    // kutusunda degilse (baska bolme, serit, vb.) dokunulmaz.
+    const bas = (e: TouchEvent) => {
+      if (e.touches.length !== 1 || !kutu.contains(e.target as Node)) {
+        yon = 'yatay';
+        return;
+      }
+      x0 = e.touches[0].clientX;
+      y0 = son = e.touches[0].clientY;
+      yon = null;
+    };
+    const kay = (e: TouchEvent) => {
+      if (e.touches.length !== 1 || !kutu.contains(e.target as Node)) return;
+      const t = e.touches[0];
+      if (!yon) {
+        const dx = Math.abs(t.clientX - x0);
+        const dy = Math.abs(t.clientY - y0);
+        if (dx < 6 && dy < 6) return;
+        yon = dy >= dx ? 'dikey' : 'yatay';
+      }
+      if (yon !== 'dikey') return;
+      e.preventDefault();
+      const fark = son - t.clientY; // parmak yukari = icerik yukari = tekerlek asagi (+)
+      son = t.clientY;
+      const hedef = termRef.current?.element?.querySelector('.xterm-screen') ?? termRef.current?.element;
+      if (!hedef || fark === 0) return;
+      const olay = new WheelEvent('wheel', {
+        deltaY: fark,
+        deltaMode: WheelEvent.DOM_DELTA_PIXEL,
+        clientX: t.clientX,
+        clientY: t.clientY,
+        bubbles: true,
+        cancelable: true,
+      });
+      // xterm normal ekran gecmisini eski `wheelDeltaY` ile okur (isaret: yukari +). Yapici ile uretilen
+      // olayda Chromium bunu deltaY ile AYNI isaretle koyar (gercek tekerlekte ters), gecmis ters
+      // kayar. Gercek tekerlek gibi acikca yazilir (Chromium'da gozlendi: 2026-12-03).
+      for (const ad of ['wheelDeltaY', 'wheelDelta']) Object.defineProperty(olay, ad, { value: -fark });
+      hedef.dispatchEvent(olay);
+    };
+    document.addEventListener('touchstart', bas, { passive: true, capture: true });
+    document.addEventListener('touchmove', kay, { passive: false, capture: true });
+    return () => {
+      document.removeEventListener('touchstart', bas, true);
+      document.removeEventListener('touchmove', kay, true);
+    };
+  }, [dar]);
+
   // Yazi boyutu tum terminallerde ortak; degisince yeniden olc.
   useEffect(() => {
     const term = termRef.current;

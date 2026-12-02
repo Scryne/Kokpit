@@ -57,7 +57,7 @@ import { DurumIsareti, EtkinlikSeridi, LimitGostergesi, etkinlikCumlesi } from '
 import { BeyinKaydiRozeti, GRUP_BASLIK, projeGruplari, tokenMetni } from './parcalar';
 import { Sure } from './saat';
 import { bildirimDinle, sicil as sicilApi, sunucuModu } from './kopru';
-import { useDarEkran } from './dar';
+import { darEkranMi, useDarEkran } from './dar';
 import TusSeridi from './TusSeridi';
 
 // durum.py her cagrida ~2 sn'lik bir Python sureci demek (09-29 olcumu). Iki koruma:
@@ -918,7 +918,9 @@ export default function App() {
       const aktif = kurulan.find((x) => x.id === yerlesim?.aktif) ?? kurulan[0];
       setAktifGrupId(aktif.grupId);
       setAktifOturumId(aktif.id);
-      if (yerlesim?.terminalde) setGorunum('terminal');
+      // Dar ekranda (telefon) kayitli duzen yokken (ilk acilis) canli oturum varsa Pano degil terminal
+      // acilir; kayitli duzen varsa onun gorunumu, oturum yoksa Pano. Masaustu ve Electron degismez.
+      if (yerlesim ? yerlesim.terminalde : darEkranMi() && tutulan.some((k) => k.canli)) setGorunum('terminal');
     }
   }, []);
 
