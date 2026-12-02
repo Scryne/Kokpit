@@ -13,6 +13,7 @@
     "electron": "electron .",
     "typecheck": "tsc -b --noEmit",
     "test:pty": "node scripts/test-pty.cjs",
+    "test:pty-kalici": "node scripts/test-pty-kalici.cjs",
     "test:ui": "node scripts/test-ui.cjs",
     "test:okuyucu": "node scripts/test-vault-okuyucu.cjs",
     "test:okuma-ui": "node scripts/test-okuma-ui.cjs",
