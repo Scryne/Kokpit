@@ -39,6 +39,7 @@ import type {
   Proje,
   SaglayiciGorunum,
   SaglayiciKimligi,
+  SicilKaydi,
   SonOturum,
 } from './types';
 import Pano from './Pano';
@@ -55,6 +56,7 @@ import CalistirKutusu from './CalistirKutusu';
 import { DurumIsareti, EtkinlikSeridi, LimitGostergesi, etkinlikCumlesi } from './Etkinlik';
 import { BeyinKaydiRozeti, GRUP_BASLIK, projeGruplari, tokenMetni } from './parcalar';
 import { Sure } from './saat';
+import { bildirimDinle, sicil as sicilApi, sunucuModu } from './kopru';
 
 // durum.py her cagrida ~2 sn'lik bir Python sureci demek (09-29 olcumu). Iki koruma:
 // - ayni anda tek istek (StrictMode'un cift effect'ini de yutar)
@@ -107,6 +109,42 @@ const EFOR_ADI: Record<Efor, string> = {
   xhigh: 'çok yüksek',
   max: 'en yüksek',
 };
+
+/** Sicil kaydi -> sekme (sunucu modu). Sicilde bolme bilgisi yok: her kayit kendi grubudur. */
+function sicilOturumu(k: SicilKaydi, grupId = 'g-' + k.oturum, oran = 1): Oturum {
+  const ad = k.baslik || k.cwd.split(/[\\/]/).filter(Boolean).pop() || 'oturum';
+  return {
+    id: k.oturum,
+    ad,
+    yol: k.cwd,
+    durumu: 'baglaniyor',
+    baslangic: k.acildi || Date.now(),
+    grupId,
+    oran,
+    ...(k.claude ? { claude: k.claude } : {}),
+    ...(k.komut === 'servis' ? { servis: { komut: k.calistir ?? '' } } : {}),
+    // Sunucudaki PTY yasiyorsa baglanilir; yasamiyorsa claude konusmasi surdurulur.
+    devam: !k.canli,
+    baglan: k.canli,
+  };
+}
+const sicilSirasi = (a: SicilKaydi, b: SicilKaydi) => a.sira - b.sira || a.acildi - b.acildi;
+
+// Bolme duzeni ve etkin sekme cihaza ozgudur: sicile yazilmaz, bu tarayicida tutulur.
+const YERLESIM_ANAHTARI = 'kokpit.yerlesim';
+interface Yerlesim {
+  oturumlar: Record<string, { g: string; o: number }>;
+  aktif: string | null;
+  terminalde: boolean;
+}
+function yerlesimOku(): Yerlesim | null {
+  try {
+    const ham = JSON.parse(localStorage.getItem(YERLESIM_ANAHTARI) ?? 'null');
+    return ham && typeof ham === 'object' && ham.oturumlar && typeof ham.oturumlar === 'object' ? ham : null;
+  } catch {
+    return null;
+  }
+}
 
 /** Onceki calismadan kalan oturumlar icin tek satirlik teklif. Bir kez gorunur. */
 function GeriYuklemeSeridi({
@@ -244,15 +282,21 @@ export default function App() {
   // bakar. Calisan PTY'ye dokunulmaz (TerminalOturumu kimligi yalniz acilista okur).
   useEffect(
     () =>
-      window.kokpit.kimlikDinle(({ id, claude }) =>
+      window.kokpit.kimlikDinle(({ id, claude }) => {
         setOturumlar((l) =>
           l.some((x) => x.id === id && !x.servis && x.claude !== claude)
             ? l.map((x) => (x.id === id ? { ...x, claude } : x))
             : l
-        )
-      ),
+        );
+        // Sunucu modu: ortak sicil de yeni kimligi bilsin; baska cihaz ve sunucu yeniden baslayinca
+        // surdurme oradan okur.
+        if (sicilApi) void sicilApi.guncelle(id, { claude }).catch(() => {});
+      }),
     []
   );
+
+  // Sunucu modunda "yol panoya kopyalandi" gibi kisa bildirimler mevcut bildirim satirinda gorunur.
+  useEffect(() => (sunucuModu ? bildirimDinle(setNotBildirimi) : undefined), []);
 
   // Gece gorevi (electron/night.cjs): main sekme durumlarini yollar; isaret Scryne'in acik eylemi.
   const [gece, setGece] = useState<NightView>({ active: false, done: false, tabs: {} });
@@ -385,6 +429,8 @@ export default function App() {
   }, [sonOturumlar, sonlariYenile]);
   useEffect(() => {
     sonlariYenile();
+    // Sunucu modunda "onceki calisma" teklifi yok: acik oturumlar sicilden kendiliginden geri gelir.
+    if (sunucuModu) return;
     void window.kokpit.defterOncekiler().then((liste) => {
       if (liste.length > 0) setOncekiler(liste);
     });
@@ -401,6 +447,104 @@ export default function App() {
     [sonlariYenile]
   );
 
+  // --- Sunucu modu (tarayici): oturum listesi sunucudaki ORTAK sicilde yasar -------------------
+  // Sekme kimlikleri (oturum + claude) sunucuda uretilir; yerel uretim yalniz Electron'da kalir.
+  // Bu cihazda kapatilan sekmeler: gec gelen eski bir sicil listesi onlari geri diriltmesin.
+  const kapatilanlar = useRef(new Set<string>());
+  const sicilKayitlari = useRef(new Map<string, SicilKaydi>());
+  // Yerel `sicil:ekle` suruyorken gelen liste ertelenir: yanit gelmeden sekmeyi "baska cihazdan
+  // gelmis" sanip `baglan` ile acmak, oysa sunucuda henuz surec yok.
+  const ekleBekleyen = useRef(0);
+  const bekleyenUzlastirma = useRef<SicilKaydi[] | null>(null);
+  const uzlastirRef = useRef<(liste: SicilKaydi[]) => void>(() => {});
+  const sicilHazir = useRef(false);
+  const ekleBitti = useCallback(() => {
+    ekleBekleyen.current = Math.max(0, ekleBekleyen.current - 1);
+    const liste = bekleyenUzlastirma.current;
+    if (ekleBekleyen.current === 0 && liste) {
+      bekleyenUzlastirma.current = null;
+      uzlastirRef.current(liste);
+    }
+  }, []);
+  const sonrakiSira = () => 1 + Math.max(-1, ...[...sicilKayitlari.current.values()].map((k) => k.sira));
+
+  /** Yeni sekme / bolme / servis: once sicile yazilir, sunucunun verdigi kimliklerle acilir. */
+  const sunucuAc = useCallback(
+    async (
+      p: Pick<Proje, 'ad' | 'yol'>,
+      tur: 'sekme' | 'bolme' | 'servis',
+      secim: { devam?: boolean; claudeId?: string | null; komut?: string } = {}
+    ) => {
+      const claudeSekmesi =
+        tur === 'servis'
+          ? oturumlarRef.current.find((o) => o.yol === p.yol && !o.servis && o.durumu === 'acik')
+          : undefined;
+      const hedefGrup = tur === 'bolme' ? aktifGrupRef.current : (claudeSekmesi?.grupId ?? null);
+      const devam = tur === 'sekme' && secim.devam === true;
+      ekleBekleyen.current++;
+      let k: SicilKaydi | null = null;
+      try {
+        k = await sicilApi!.ekle({
+          baslik: p.ad,
+          cwd: p.yol,
+          komut: tur === 'servis' ? 'servis' : devam ? 'claude-devam' : 'claude',
+          ...(devam && secim.claudeId ? { claude: secim.claudeId } : {}),
+          calistir: tur === 'servis' ? (secim.komut ?? null) : null,
+          sira: sonrakiSira(),
+          acildi: Date.now(),
+        });
+      } catch {
+        k = null;
+      }
+      if (!k) {
+        ekleBitti();
+        setNotBildirimi('Oturum açılamadı: sunucuya ulaşılamadı');
+        return;
+      }
+      sicilKayitlari.current.set(k.oturum, k);
+      const id = k.oturum;
+      const claude = k.claude ?? undefined;
+      const grupId = hedefGrup ?? 'g-' + id;
+      if (tur !== 'servis') {
+        window.kokpit.defterOlay({ olay: 'acildi', id, ad: p.ad, yol: p.yol, ...(claude ? { claude } : {}) });
+      }
+      const yeni: Oturum = {
+        id,
+        ad: p.ad,
+        yol: p.yol,
+        durumu: 'baglaniyor',
+        baslangic: Date.now(),
+        grupId,
+        oran: 1,
+        ...(devam ? { devam: true } : {}),
+        ...(claude ? { claude } : {}),
+        ...(tur === 'servis' ? { servis: { komut: secim.komut ?? '' } } : {}),
+      };
+      setOturumlar((o) => {
+        const kalan = o.filter((x) => x.id !== id);
+        if (!hedefGrup) return [...kalan, yeni];
+        const grup = kalan.filter((x) => x.grupId === hedefGrup);
+        const yeniOran = grup.length > 0 ? 1 / (grup.length + 1) : 1;
+        const olcek = 1 - yeniOran;
+        return [
+          ...kalan.map((x) => (x.grupId === hedefGrup ? { ...x, oran: x.oran * olcek } : x)),
+          { ...yeni, oran: yeniOran },
+        ];
+      });
+      if (tur === 'bolme') {
+        setAktifOturumId(id);
+      } else {
+        setAktifGrupId(grupId);
+        // Servis: odak claude'da kalsin (varsa): sunucu ciktisi izlenir, yazilmaz.
+        setAktifOturumId(tur === 'servis' && claudeSekmesi ? claudeSekmesi.id : id);
+        setGorunum('terminal');
+        setKenarAcik(false);
+      }
+      ekleBitti();
+    },
+    [ekleBitti]
+  );
+
   /**
    * Yeni sekme: kendi grubunda tek bolme. `devam` geri yukleme / surdurme: kimlik varsa
    * `claude --resume <kimlik>` (tam o konusma), yoksa `--continue` (eski defter kaydi).
@@ -408,6 +552,11 @@ export default function App() {
    * surdurme tahmin yerine bu kimlige bakar.
    */
   const sekmeAc = useCallback((p: Pick<Proje, 'ad' | 'yol'>, devam = false, claudeId?: string | null) => {
+    // Sunucu modu: kimlikleri sunucu uretir, sekme yanit gelince acilir (donen deger kullanilmaz).
+    if (sunucuModu) {
+      void sunucuAc(p, 'sekme', { devam, claudeId });
+      return '';
+    }
     const id = yeniId(p);
     const grupId = 'g-' + id;
     const claude = devam ? claudeId ?? undefined : crypto.randomUUID();
@@ -432,13 +581,17 @@ export default function App() {
     setGorunum('terminal');
     setKenarAcik(false);
     return id;
-  }, []);
+  }, [sunucuAc]);
 
   /** Bolme: aktif sekmenin icine yan yana ikinci (ucuncu...) terminal. */
   const bolmeAc = useCallback(
     (p: Proje) => {
       if (!aktifGrupId) {
         sekmeAc(p);
+        return;
+      }
+      if (sunucuModu) {
+        void sunucuAc(p, 'bolme');
         return;
       }
       const id = yeniId(p);
@@ -464,7 +617,7 @@ export default function App() {
       });
       setAktifOturumId(id);
     },
-    [aktifGrupId, sekmeAc]
+    [aktifGrupId, sekmeAc, sunucuAc]
   );
 
   /**
@@ -479,6 +632,10 @@ export default function App() {
       const mevcut = simdiki.find((o) => o.yol === p.yol && o.servis && o.durumu !== 'bitti' && o.durumu !== 'hata');
       if (mevcut) {
         grubaGit(mevcut.grupId, mevcut.id);
+        return;
+      }
+      if (sunucuModu) {
+        void sunucuAc(p, 'servis', { komut });
         return;
       }
       const claude = simdiki.find((o) => o.yol === p.yol && !o.servis && o.durumu === 'acik');
@@ -510,7 +667,7 @@ export default function App() {
       console.info('[calistir] ' + p.ad + ': ' + komut);
     },
     // grubaGit asagida tanimli ama kararli (bagimliliksiz useCallback); cagri aninda hazir.
-    []
+    [sunucuAc]
   );
 
   // Komutu bilinmeyen projede sorulan kutu (CalistirKutusu).
@@ -536,6 +693,45 @@ export default function App() {
   const servisYenidenBaslat = useCallback((id: string) => {
     const o = oturumlarRef.current.find((x) => x.id === id);
     if (!o?.servis) return;
+    if (sunucuModu) {
+      // Yeni kimlik sunucudan: yeni kayit yazilir, eskisi silinir (eski sekmenin kapanisi eski sureci bitirir).
+      const servis = o.servis;
+      void (async () => {
+        ekleBekleyen.current++;
+        let k: SicilKaydi | null = null;
+        try {
+          k = await sicilApi!.ekle({
+            baslik: o.ad,
+            cwd: o.yol,
+            komut: 'servis',
+            calistir: servis.komut,
+            sira: sonrakiSira(),
+            acildi: Date.now(),
+          });
+        } catch {
+          k = null;
+        }
+        if (!k) {
+          ekleBitti();
+          setNotBildirimi('Oturum açılamadı: sunucuya ulaşılamadı');
+          return;
+        }
+        const yeniKimlik = k.oturum;
+        sicilKayitlari.current.set(yeniKimlik, k);
+        kapatilanlar.current.add(id);
+        void sicilApi!.sil(id).catch(() => {});
+        setOturumlar((l) =>
+          l.map((x) =>
+            x.id === id && x.servis
+              ? { ...x, id: yeniKimlik, durumu: 'baglaniyor', mesaj: undefined, baslangic: Date.now(), servis: { komut: x.servis.komut }, baglan: false }
+              : x
+          )
+        );
+        setAktifOturumId((a) => (a === id ? yeniKimlik : a));
+        ekleBitti();
+      })();
+      return;
+    }
     const yeni = yeniId(o);
     setOturumlar((l) =>
       l.map((x) =>
@@ -545,7 +741,7 @@ export default function App() {
       )
     );
     setAktifOturumId((a) => (a === id ? yeni : a));
-  }, []);
+  }, [ekleBitti]);
 
   const onAdres = useCallback((id: string, adres: string) => {
     setOturumlar((l) => l.map((x) => (x.id === id && x.servis ? { ...x, servis: { ...x.servis, adres } } : x)));
@@ -560,7 +756,7 @@ export default function App() {
    * degisiklikler ezilmez); odak ve defter yan etkileri disarida bir kez yapilir.
    */
   const kapat = useCallback(
-    (idler: string[]) => {
+    (idler: string[], uzak = false) => {
       const kume = new Set(idler);
       const simdiki = oturumlarRef.current;
       const kapanan = simdiki.filter((x) => kume.has(x.id));
@@ -568,7 +764,14 @@ export default function App() {
 
       const etkilenenGruplar = new Set(kapanan.map((x) => x.grupId));
       // Servis bolmeleri claude oturumu degil: deftere girmezler (geri yukleme claude acardi).
-      for (const x of kapanan) if (!x.servis) defterKapandi(x.id, 'kullanici');
+      // `uzak`: sekme baska cihazda kapatildi, defteri o yazdi; sicil kaydi da zaten silindi.
+      for (const x of kapanan) if (!x.servis && !uzak) defterKapandi(x.id, 'kullanici');
+      if (sunucuModu) {
+        for (const x of kapanan) {
+          kapatilanlar.current.add(x.id);
+          if (!uzak) void sicilApi!.sil(x.id).catch(() => {});
+        }
+      }
 
       // Etkilenen gruplarda kalan bolmeler bosalan payi paylasir.
       const cikar = (liste: Oturum[]) => {
@@ -604,6 +807,130 @@ export default function App() {
     },
     [defterKapandi]
   );
+
+  /**
+   * `sicil:degisti` ya da (yeniden) baglanma sonrasi liste: bu cihazin sekmeleri sicile uyar.
+   * Baska cihazda acilan sekme burada belirir (etkin sekme degismez), kapatilan kapanir.
+   * Bolme duzeni ve etkin sekmeye dokunulmaz.
+   */
+  const uzlastir = useCallback(
+    (liste: SicilKaydi[]) => {
+      if (ekleBekleyen.current > 0) {
+        bekleyenUzlastirma.current = liste;
+        return;
+      }
+      const harita = new Map(liste.map((k) => [k.oturum, k]));
+      sicilKayitlari.current = harita;
+      const mevcut = oturumlarRef.current;
+      const varOlan = new Set(mevcut.map((x) => x.id));
+      const eklenecek = liste
+        .filter((k) => !varOlan.has(k.oturum) && !kapatilanlar.current.has(k.oturum) && (k.canli || k.claude))
+        .sort(sicilSirasi);
+      const silinecek = mevcut.filter((x) => !harita.has(x.id)).map((x) => x.id);
+      const kimlikDegisen = (x: Oturum) => {
+        const k = harita.get(x.id);
+        return !!k && !x.servis && !!k.claude && k.claude !== x.claude;
+      };
+      if (eklenecek.length > 0) {
+        setOturumlar((o) => {
+          const idler = new Set(o.map((x) => x.id));
+          const yeni = eklenecek.filter((k) => !idler.has(k.oturum)).map((k) => sicilOturumu(k));
+          return yeni.length > 0 ? [...o, ...yeni] : o;
+        });
+        // Bu cihazin etkin sekmesi yoksa (hepsi kapanmis) gelen sekme secili olsun; varsa dokunulmaz.
+        if (aktifOturumRef.current === null) {
+          setAktifGrupId('g-' + eklenecek[0].oturum);
+          setAktifOturumId(eklenecek[0].oturum);
+        }
+      }
+      if (mevcut.some(kimlikDegisen)) {
+        setOturumlar((o) => o.map((x) => (kimlikDegisen(x) ? { ...x, claude: harita.get(x.id)!.claude! } : x)));
+      }
+      if (silinecek.length > 0) kapat(silinecek, true);
+    },
+    [kapat]
+  );
+  uzlastirRef.current = uzlastir;
+
+  /** Acilis: sicildeki sekmeler geri kurulur; canli olmayan ve claude'suz kayitlar (servis, duz kabuk) silinir. */
+  const sicilIlkYukle = useCallback((liste: SicilKaydi[]) => {
+    sicilKayitlari.current = new Map(liste.map((k) => [k.oturum, k]));
+    const tutulan: SicilKaydi[] = [];
+    for (const k of liste) {
+      if (!k.canli && !k.claude) void sicilApi!.sil(k.oturum).catch(() => {});
+      else tutulan.push(k);
+    }
+    tutulan.sort(sicilSirasi);
+    const yerlesim = yerlesimOku();
+    const grupAdi = (k: SicilKaydi) => yerlesim?.oturumlar[k.oturum]?.g ?? 'g-' + k.oturum;
+    const uyeSayisi = new Map<string, number>();
+    for (const k of tutulan) uyeSayisi.set(grupAdi(k), (uyeSayisi.get(grupAdi(k)) ?? 0) + 1);
+    const ham = tutulan.map((k) => ({
+      k,
+      grup: grupAdi(k),
+      oran: yerlesim?.oturumlar[k.oturum]?.o ?? 1 / (uyeSayisi.get(grupAdi(k)) ?? 1),
+    }));
+    const toplam = new Map<string, number>();
+    for (const h of ham) toplam.set(h.grup, (toplam.get(h.grup) ?? 0) + h.oran);
+    const kurulan = ham.map((h) => sicilOturumu(h.k, h.grup, h.oran / (toplam.get(h.grup) || 1)));
+    if (kurulan.length === 0) return;
+    setOturumlar((o) => {
+      const idler = new Set(o.map((x) => x.id));
+      const yeni = kurulan.filter((x) => !idler.has(x.id) && !kapatilanlar.current.has(x.id));
+      return yeni.length > 0 ? [...o, ...yeni] : o;
+    });
+    if (aktifOturumRef.current === null) {
+      const aktif = kurulan.find((x) => x.id === yerlesim?.aktif) ?? kurulan[0];
+      setAktifGrupId(aktif.grupId);
+      setAktifOturumId(aktif.id);
+      if (yerlesim?.terminalde) setGorunum('terminal');
+    }
+  }, []);
+
+  useEffect(() => {
+    const api = sicilApi;
+    if (!api) return;
+    let iptal = false;
+    const yukle = () => {
+      void api.liste().then(
+        (liste) => {
+          if (iptal || !Array.isArray(liste)) return;
+          if (!sicilHazir.current) {
+            sicilHazir.current = true;
+            sicilIlkYukle(liste);
+          } else {
+            uzlastir(liste);
+          }
+        },
+        () => {}
+      );
+    };
+    // Her (yeniden) baglanmada liste yeniden okunur: kopukken kacan degisiklikler uzlasir.
+    const baglandiBirak = api.baglandi(yukle);
+    const degistiBirak = api.degisti((liste) => {
+      if (sicilHazir.current) uzlastir(liste);
+    });
+    return () => {
+      iptal = true;
+      baglandiBirak();
+      degistiBirak();
+    };
+  }, [sicilIlkYukle, uzlastir]);
+
+  // Bolme duzeni ve etkin sekme bu tarayicida kalir (sicil cihazlar arasi ortaktir, duzen degil).
+  useEffect(() => {
+    if (!sunucuModu || !sicilHazir.current) return;
+    const kayit: Yerlesim = {
+      oturumlar: Object.fromEntries(oturumlar.map((o) => [o.id, { g: o.grupId, o: o.oran }])),
+      aktif: aktifOturumId,
+      terminalde: gorunum === 'terminal',
+    };
+    try {
+      localStorage.setItem(YERLESIM_ANAHTARI, JSON.stringify(kayit));
+    } catch {
+      /* depolama dolu ya da kapali: duzen hatirlanmaz */
+    }
+  }, [oturumlar, aktifOturumId, gorunum]);
 
   const oturumDurumu = useCallback(
     (id: string, durumu: OturumDurumu, mesaj?: string) => {
@@ -1065,14 +1392,17 @@ export default function App() {
     // Hizli komutlar aktif oturuma ("devam" yazip Enter). Terminal gorunumu disinda da calisir.
     const hedef = oturumlar.find((o) => o.id === aktifOturumId && o.durumu === 'acik' && !o.servis);
     if (hedef) {
+      // Gece gorevi sunucu modunda yok: palette gosterilmez.
       const geceMi = !!gece.tabs[hedef.id] && gece.tabs[hedef.id] !== 'closed';
-      k.push({
-        id: 'e-gece',
-        grup: 'Eylem',
-        baslik: geceMi ? 'Gece görevini kaldır' : 'Gece görevi olarak işaretle',
-        ipucu: hedef.ad,
-        calistir: () => geceDegistir(hedef.id),
-      });
+      if (!sunucuModu) {
+        k.push({
+          id: 'e-gece',
+          grup: 'Eylem',
+          baslik: geceMi ? 'Gece görevini kaldır' : 'Gece görevi olarak işaretle',
+          ipucu: hedef.ad,
+          calistir: () => geceDegistir(hedef.id),
+        });
+      }
       hizliKomutlar.forEach((hk, i) =>
         k.push({
           id: 'h-' + i,
@@ -2023,6 +2353,7 @@ export default function App() {
                             e={etkinlik.oturumlar[o.id]}
                             sag={
                               <>
+                                {!sunucuModu && (
                                 <button
                                   type="button"
                                   aria-pressed={!!gece.tabs[o.id] && gece.tabs[o.id] !== 'closed'}
@@ -2034,6 +2365,7 @@ export default function App() {
                                   <Moon className="size-3.5" aria-hidden="true" />
                                   Gece görevi
                                 </button>
+                                )}
                                 {hizliKomutlar.length > 0 && (
                                   <HizliKomutMenusu
                                     komutlar={hizliKomutlar}
@@ -2058,6 +2390,7 @@ export default function App() {
                             devam={o.devam}
                             claudeId={o.claude}
                             servis={o.servis?.komut}
+                            baglan={o.baglan}
                             onAdres={onAdres}
                             yaziBoyutu={yaziBoyutu}
                             onDurum={oturumDurumu}

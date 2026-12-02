@@ -508,27 +508,28 @@ ptyWss.on('connection', (istemci) => {
   const acilisSayaci = setTimeout(() => { if (arka && arka.readyState !== WebSocket.OPEN) kapat(); }, 5000);
   arka.on('open', () => {
     clearTimeout(acilisSayaci);
-    for (const parca of kuyruk) {
-      try { arka.send(parca); } catch { /* kapaniyor */ }
+    for (const [parca, ikili] of kuyruk) {
+      try { arka.send(parca, { binary: ikili }); } catch { /* kapaniyor */ }
     }
     kuyruk.length = 0;
   });
-  arka.on('message', (veri) => {
+  // ws v8 metni de Buffer verir; `binary` bayragi aktarilmazsa tarayici Blob alir ve JSON cozemez.
+  arka.on('message', (veri, ikili) => {
     if (istemci.readyState === WebSocket.OPEN) {
-      try { istemci.send(veri); } catch { kapat(); }
+      try { istemci.send(veri, { binary: ikili }); } catch { kapat(); }
     }
   });
   arka.on('close', kapat);
   arka.on('error', kapat);
 
-  istemci.on('message', (veri) => {
+  istemci.on('message', (veri, ikili) => {
     if (arka && arka.readyState === WebSocket.OPEN) {
-      try { arka.send(veri); } catch { kapat(); }
+      try { arka.send(veri, { binary: ikili }); } catch { kapat(); }
     } else {
       // Arka uc baglantisi acilmadan gelen mesajlar kuyruga alinir.
       kuyrukBoy += veri.length || 0;
       if (kuyrukBoy > KUYRUK_SINIR) { kapat(); return; }
-      kuyruk.push(veri);
+      kuyruk.push([veri, ikili]);
     }
   });
   istemci.on('close', kapat);

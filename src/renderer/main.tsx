@@ -1,6 +1,10 @@
+// Tarayicida `window.kokpit` yok: kopru onu /rpc uzerinden kurar. Electron'da preload kurmustur
+// ve kopru hicbir sey yapmaz. Bu import App'ten ONCE gelmeli.
+import { sunucuModu } from './kopru';
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import App from './App';
+import SunucuDiyalogu from './Diyalog';
 import './index.css';
 
 // Pencerenin herhangi bir yerine birakilan dosya sayfayi o dosyaya GOTURMESIN.
@@ -15,5 +19,6 @@ window.kokpit.pencereOdakDinle((odakta) => document.documentElement.classList.to
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <App />
+    {sunucuModu && <SunucuDiyalogu />}
   </StrictMode>
 );

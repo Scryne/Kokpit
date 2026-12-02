@@ -175,16 +175,40 @@ export interface Oturum {
    * ve kapatma onayina girmez; kapaninca surec agaci oldurulur.
    */
   servis?: { komut: string; adres?: string };
+  /**
+   * Yalniz sunucu modu (tarayici): sekme sicilden geldi ve sunucudaki PTY yasiyor olabilir;
+   * terminal `ac` yerine once `baglan` yollar. Yeni acilan sekmede yok.
+   */
+  baglan?: boolean;
 }
 
+/** Electron: yerel PTY sunucusunun portu ve token'i. */
 export interface PtyBilgi {
   port: number;
   token: string;
 }
 
+/** Tarayici: PTY'ye sayfayla ayni kokten, vekil yoluyla baglanilir; token tarayiciya gelmez. */
+export interface PtyYolBilgi {
+  yol: string;
+}
+
 export type PtyBilgiSonuc =
-  | { bilgi: PtyBilgi; hata?: undefined }
+  | { bilgi: PtyBilgi | PtyYolBilgi; hata?: undefined }
   | { hata: string; bilgi?: undefined };
+
+/** Sunucunun ortak oturum sicili (electron/oturum-sicili.cjs) kaydi. */
+export interface SicilKaydi {
+  oturum: string;
+  baslik: string;
+  cwd: string;
+  komut: string;
+  claude: string | null;
+  calistir: string | null;
+  sira: number;
+  acildi: number;
+  canli: boolean;
+}
 
 export type DefterOlayi =
   | { olay: 'acildi'; id: string; ad: string; yol: string; claude?: string }
@@ -466,7 +490,8 @@ declare global {
       durumGetir: () => Promise<DurumSonuc>;
       klasorAc: (yol: string) => Promise<boolean>;
       ptyBilgi: () => Promise<PtyBilgiSonuc>;
-      dosyaYolu: (dosya: File) => string;
+      /** Electron: eszamanli yol. Tarayici: dosya sunucuya yuklenir, sunucudaki yol gelir ('' = olmadi). */
+      dosyaYolu: (dosya: File) => string | Promise<string>;
       linkAc: (url: string) => Promise<boolean>;
       pencereOdakla: () => Promise<void>;
       onayla: (secenek: {
