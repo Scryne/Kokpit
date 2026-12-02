@@ -408,3 +408,11 @@ html.arka-plan .animate-pulse {
     transition-duration: 0.01ms !important;
   }
 }
+
+/* Dar ekran (telefon, yalniz sunucu modu; App.tsx html'e sinifi ekler): sayfa kaydirilmaz,
+   yenile-cek/asiri kaydirma kapali; kaydirma terminalin ve Pano'nun kendi alanlarinda. */
+html.dar-ekran,
+html.dar-ekran body {
+  overflow: hidden;
+  overscroll-behavior: none;
+}

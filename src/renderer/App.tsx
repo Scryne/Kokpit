@@ -57,6 +57,8 @@ import { DurumIsareti, EtkinlikSeridi, LimitGostergesi, etkinlikCumlesi } from '
 import { BeyinKaydiRozeti, GRUP_BASLIK, projeGruplari, tokenMetni } from './parcalar';
 import { Sure } from './saat';
 import { bildirimDinle, sicil as sicilApi, sunucuModu } from './kopru';
+import { useDarEkran } from './dar';
+import TusSeridi from './TusSeridi';
 
 // durum.py her cagrida ~2 sn'lik bir Python sureci demek (09-29 olcumu). Iki koruma:
 // - ayni anda tek istek (StrictMode'un cift effect'ini de yutar)
@@ -194,6 +196,11 @@ export default function App() {
   const [yukleniyor, setYukleniyor] = useState(true);
   const [gorunum, setGorunum] = useState<Gorunum>('pano');
   const [kenarAcik, setKenarAcik] = useState(true);
+  // Dar ekran (telefon, yalniz sunucu modu): gezinme cekmeceye iner. `kenarAcik` masaustu
+  // duzenidir ve kalici ayardir; cekmece ona dokunmaz.
+  const dar = useDarEkran();
+  const [cekmeceAcik, setCekmeceAcik] = useState(false);
+  const kenarSunucuda = useRef(true);
   const [yaziBoyutu, setYaziBoyutu] = useState(YAZI_BOYUTU.varsayilan);
   // Proje listelerinde arsiv grubu (olduğu gibi / donduruldu / birakildi) acik mi. Kalici.
   const [arsivAcik, setArsivAcik] = useState(false);
@@ -258,6 +265,7 @@ export default function App() {
     void window.kokpit.ayarGetir().then((a) => {
       if (iptal) return;
       setKenarAcik(a.kenarAcik);
+      kenarSunucuda.current = a.kenarAcik;
       setYaziBoyutu(a.yaziBoyutu);
       setArsivAcik(a.arsivAcik === true);
       setOkumaTema(a.okumaTema === 'acik' ? 'acik' : 'koyu');
@@ -269,8 +277,35 @@ export default function App() {
   }, []);
   useEffect(() => {
     if (!ayarHazir.current) return;
-    void window.kokpit.ayarKaydet({ kenarAcik, yaziBoyutu, arsivAcik, okumaTema });
-  }, [kenarAcik, yaziBoyutu, arsivAcik, okumaTema]);
+    // Dar ekranda kenarAcik sekme acarken kendiliginden degisir; bu cihazin degisikligi kalici ayara
+    // (masaustunun) yazilmaz.
+    if (!dar) kenarSunucuda.current = kenarAcik;
+    void window.kokpit.ayarKaydet({ kenarAcik: kenarSunucuda.current, yaziBoyutu, arsivAcik, okumaTema });
+  }, [kenarAcik, yaziBoyutu, arsivAcik, okumaTema, dar]);
+
+  // Dar ekran: html sinifi (asiri kaydirma/yenile-cek kapali) ve klavye acilinca gorunur yukseklik
+  // (visualViewport). Yazma cubugu klavyenin ustunde kalsin diye kok yukseklik buna baglanir.
+  useEffect(() => {
+    const kok = document.documentElement;
+    kok.classList.toggle('dar-ekran', dar);
+    if (!dar) {
+      kok.style.removeProperty('--vvh');
+      setCekmeceAcik(false);
+      return;
+    }
+    const vv = window.visualViewport;
+    const uygula = () => {
+      if (vv) kok.style.setProperty('--vvh', vv.height + 'px');
+    };
+    uygula();
+    vv?.addEventListener('resize', uygula);
+    vv?.addEventListener('scroll', uygula);
+    return () => {
+      vv?.removeEventListener('resize', uygula);
+      vv?.removeEventListener('scroll', uygula);
+      kok.style.removeProperty('--vvh');
+    };
+  }, [dar]);
 
   useEffect(() => {
     void window.kokpit.etkinlikAnlik().then(setEtkinlik);
@@ -1056,6 +1091,31 @@ export default function App() {
     return null;
   }, []);
 
+  // Dar ekran yazma cubugu / tus seridi: etkin terminale. Tuslar dogrudan PTY'ye, metin yapistirilip
+  // ardindan Enter (hizli komutla ayni 350 ms ara: claude yapistirmayi Enter'dan ayirsin).
+  const tusGonder = useCallback((d: string) => {
+    const id = aktifOturumRef.current;
+    if (id) oturumApileri.current.get(id)?.yaz(d);
+  }, []);
+  const klavyeAc = useCallback(() => {
+    const id = aktifOturumRef.current;
+    if (id) oturumApileri.current.get(id)?.klavyeAc();
+  }, []);
+  const metinGonder = useCallback(async (metin: string) => {
+    const id = aktifOturumRef.current;
+    const api = id ? oturumApileri.current.get(id) : undefined;
+    if (!id || !api || gonderiliyor.current.has(id)) return;
+    gonderiliyor.current.add(id);
+    try {
+      if (!api.yapistir(metin)) return;
+      await new Promise((r) => setTimeout(r, 350));
+      api.yaz('\r');
+    } finally {
+      gonderiliyor.current.delete(id);
+    }
+    setOturumlar((l) => (l.some((x) => x.id === id && x.dikkat) ? l.map((x) => (x.id === id ? { ...x, dikkat: false } : x)) : l));
+  }, []);
+
   // Rozet, kullanici o bolmeye BAKINCA duser: aktif grup + terminal gorunumu + pencere odakta.
   useEffect(() => {
     const temizle = () => {
@@ -1555,22 +1615,62 @@ export default function App() {
     document.body.style.userSelect = 'none';
   };
 
+  // Cekmecede icerik her zaman genis (etiketli); masaustunda kenarAcik.
+  const kenarGoster = dar || kenarAcik;
+
+  // Dar ekranda bir sekme = bir bolme (etkin bolme tam genislik, digerleri sekme seridinden secilir);
+  // gruplama verisi degismez, masaustunde ayni duzen geri gelir.
+  const gorunenUye = (uyeler: Oturum[]) => (uyeler.find((x) => x.id === aktifOturumId) ?? uyeler[0]).id;
+  const seritOgeleri = dar
+    ? oturumlar.map((o) => ({ id: o.id, grupId: o.grupId, uyeler: [o], secili: o.id === gorunenUye(gruplar.find((g) => g.id === aktifGrupId)?.uyeler ?? [o]) && o.grupId === aktifGrupId }))
+    : gruplar.map((g) => ({ id: g.id, grupId: g.id, uyeler: g.uyeler, secili: g.id === aktifGrupId }));
+
   return (
-    <div className="flex h-dvh gap-3 p-3">
-      {/* ---- Sol kenar: terminale gecince daralir, Ctrl+B geri acar ---- */}
+    <div
+      className={dar ? 'flex gap-0 p-2' : 'flex h-dvh gap-3 p-3'}
+      style={
+        dar
+          ? {
+              height: 'var(--vvh, 100dvh)',
+              paddingTop: 'max(0.5rem, env(safe-area-inset-top))',
+              paddingRight: 'max(0.5rem, env(safe-area-inset-right))',
+              paddingBottom: 'max(0.5rem, env(safe-area-inset-bottom))',
+              paddingLeft: 'max(0.5rem, env(safe-area-inset-left))',
+            }
+          : undefined
+      }
+    >
+      {dar && cekmeceAcik && (
+        <button
+          type="button"
+          aria-label="Menüyü kapat"
+          onClick={() => setCekmeceAcik(false)}
+          className="fixed inset-0 z-30 cursor-default bg-black/50"
+        />
+      )}
+      {/* ---- Sol kenar: terminale gecince daralir, Ctrl+B geri acar. Dar ekranda cekmece. ---- */}
       <aside
+        // Cekmecede bir dugmeye basilinca (sayfa, proje, ayarlar) kapanir.
+        onClick={(e) => {
+          if (dar && (e.target as HTMLElement).closest('button')) setCekmeceAcik(false);
+        }}
+        style={dar ? { paddingTop: 'env(safe-area-inset-top)', paddingBottom: 'env(safe-area-inset-bottom)' } : undefined}
         className={
-          // Genislik BILEREK anime edilmiyor: blur'lu bir yuzeyin boyutunu anime etmek her karede
-          // yeniden blur + ana alanda layout + xterm fit + PTY resize demek (DESIGN.md kurali).
-          'cam halka relative flex shrink-0 flex-col overflow-hidden rounded-base bg-cam ' +
-          (kenarAcik ? 'w-56' : 'w-14')
+          dar
+            ? // Cekmece opak: arkadaki sayfa metni icinden okunmasin (not kutusuyla ayni taban).
+              'halka fixed inset-y-0 left-0 z-40 w-64 max-w-[85vw] flex-col overflow-hidden rounded-r-base bg-bg-base ' +
+              (cekmeceAcik ? 'flex' : 'hidden')
+            : // Genislik BILEREK anime edilmiyor: blur'lu bir yuzeyin boyutunu anime etmek her karede
+              // yeniden blur + ana alanda layout + xterm fit + PTY resize demek (DESIGN.md kurali).
+              'cam halka relative flex shrink-0 flex-col overflow-hidden rounded-base bg-cam ' +
+              (kenarAcik ? 'w-56' : 'w-14')
         }
       >
-        <div className={'py-4 ' + (kenarAcik ? 'px-4' : 'px-0 text-center')}>
+        <div className={'py-4 ' + (kenarGoster ? 'px-4' : 'px-0 text-center')}>
           <p className="enstruman text-sm font-semibold tracking-tight text-metin">
-            {kenarAcik ? 'Kokpit' : 'K'}
+            {kenarGoster ? 'Kokpit' : 'K'}
           </p>
-          {kenarAcik && (
+          {kenarGoster && (
             <p className="mt-0.5 text-xs text-metin-soluk">
               {durum ? new Date(durum.olculdu).toLocaleTimeString('tr-TR') + ' ölçümü' : 'okunuyor'}
             </p>
@@ -1586,14 +1686,14 @@ export default function App() {
             aria-current={gorunum === 'pano' ? 'page' : undefined}
             className={
               'flex w-full cursor-pointer items-center gap-2.5 rounded-kontrol px-2.5 py-2 text-sm transition-colors duration-[180ms] ' +
-              (kenarAcik ? '' : 'justify-center ') +
+              (kenarGoster ? '' : 'justify-center ') +
               (gorunum === 'pano'
                 ? 'bg-yuzey text-metin'
                 : 'text-metin-ikincil hover:bg-yuzey hover:text-metin')
             }
           >
             <LayoutDashboard className="size-4 shrink-0" aria-hidden="true" />
-            {kenarAcik && 'Pano'}
+            {kenarGoster && 'Pano'}
           </button>
           <button
             type="button"
@@ -1603,15 +1703,15 @@ export default function App() {
             aria-current={gorunum === 'terminal' ? 'page' : undefined}
             className={
               'mt-1 flex w-full cursor-pointer items-center gap-2.5 rounded-kontrol px-2.5 py-2 text-sm transition-colors duration-[180ms] ' +
-              (kenarAcik ? '' : 'justify-center ') +
+              (kenarGoster ? '' : 'justify-center ') +
               (gorunum === 'terminal'
                 ? 'bg-yuzey text-metin'
                 : 'text-metin-ikincil hover:bg-yuzey hover:text-metin')
             }
           >
             <TerminalSquare className="size-4 shrink-0" aria-hidden="true" />
-            {kenarAcik && 'Terminaller'}
-            {kenarAcik && oturumlar.length > 0 && (
+            {kenarGoster && 'Terminaller'}
+            {kenarGoster && oturumlar.length > 0 && (
               <span className="enstruman ml-auto text-xs text-metin-soluk">{oturumlar.length}</span>
             )}
           </button>
@@ -1623,15 +1723,15 @@ export default function App() {
             aria-current={gorunum === 'saglik' ? 'page' : undefined}
             className={
               'mt-1 flex w-full cursor-pointer items-center gap-2.5 rounded-kontrol px-2.5 py-2 text-sm transition-colors duration-[180ms] ' +
-              (kenarAcik ? '' : 'justify-center ') +
+              (kenarGoster ? '' : 'justify-center ') +
               (gorunum === 'saglik'
                 ? 'bg-yuzey text-metin'
                 : 'text-metin-ikincil hover:bg-yuzey hover:text-metin')
             }
           >
             <Activity className="size-4 shrink-0" aria-hidden="true" />
-            {kenarAcik && 'Sağlık'}
-            {kenarAcik && saglikSayisi.toplam > 0 && (
+            {kenarGoster && 'Sağlık'}
+            {kenarGoster && saglikSayisi.toplam > 0 && (
               <span className="enstruman ml-auto text-xs text-dikkat-metin" title={saglikSayisi.baslik}>
                 {saglikSayisi.toplam}
               </span>
@@ -1645,15 +1745,15 @@ export default function App() {
             aria-current={gorunum === 'envanter' ? 'page' : undefined}
             className={
               'mt-1 flex w-full cursor-pointer items-center gap-2.5 rounded-kontrol px-2.5 py-2 text-sm transition-colors duration-[180ms] ' +
-              (kenarAcik ? '' : 'justify-center ') +
+              (kenarGoster ? '' : 'justify-center ') +
               (gorunum === 'envanter'
                 ? 'bg-yuzey text-metin'
                 : 'text-metin-ikincil hover:bg-yuzey hover:text-metin')
             }
           >
             <Boxes className="size-4 shrink-0" aria-hidden="true" />
-            {kenarAcik && 'Envanter'}
-            {kenarAcik &&
+            {kenarGoster && 'Envanter'}
+            {kenarGoster &&
               durum &&
               durum.envanter.drift_kayitsiz.length + durum.envanter.drift_hayalet.length > 0 && (
                 <span
@@ -1672,15 +1772,15 @@ export default function App() {
             aria-current={gorunum === 'okuma' ? 'page' : undefined}
             className={
               'mt-1 flex w-full cursor-pointer items-center gap-2.5 rounded-kontrol px-2.5 py-2 text-sm transition-colors duration-[180ms] ' +
-              (kenarAcik ? '' : 'justify-center ') +
+              (kenarGoster ? '' : 'justify-center ') +
               (gorunum === 'okuma'
                 ? 'bg-yuzey text-metin'
                 : 'text-metin-ikincil hover:bg-yuzey hover:text-metin')
             }
           >
             <BookOpen className="size-4 shrink-0" aria-hidden="true" />
-            {kenarAcik && 'Okuma'}
-            {kenarAcik && okunmamisNot > 0 && (
+            {kenarGoster && 'Okuma'}
+            {kenarGoster && okunmamisNot > 0 && (
               <span className="enstruman ml-auto text-xs text-aksan-metin" title={okunmamisNot + ' okunmamış not'}>
                 {okunmamisNot}
               </span>
@@ -1691,7 +1791,7 @@ export default function App() {
         {/* Projeler, envanter grubuna gore. Arsiv (olduğu gibi / donduruldu / birakildi)
             varsayilan kapali: Scryne 09-29'da eski projelere donmeme karari verdi, 15 satirin
             10'u her gun gozun onunde duruyordu. */}
-        {kenarAcik && (
+        {kenarGoster && (
         <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-3 mt-4">
           {projeGruplari(durum?.projeler ?? []).map(({ grup, projeler }) => {
             const arsiv = grup === 'arsiv';
@@ -1767,13 +1867,13 @@ export default function App() {
         </div>
         )}
 
-        {kenarAcik && etkinlik.limitler && (
+        {kenarGoster && etkinlik.limitler && (
           <div className="border-t border-kenar px-4 py-3">
             <LimitGostergesi limitler={etkinlik.limitler} />
           </div>
         )}
 
-        {kenarAcik && durum && (
+        {kenarGoster && durum && (
           <div className="border-t border-kenar px-4 py-3">
             <p className="etiket">Bilgi tabanı</p>
             <p className="enstruman mt-1 text-xs text-metin-ikincil">
@@ -1795,14 +1895,14 @@ export default function App() {
             aria-current={gorunum === 'ayarlar' ? 'page' : undefined}
             className={
               'flex w-full cursor-pointer items-center gap-2.5 rounded-kontrol px-2.5 py-2 text-sm transition-colors duration-[180ms] ' +
-              (kenarAcik ? '' : 'justify-center ') +
+              (kenarGoster ? '' : 'justify-center ') +
               (gorunum === 'ayarlar'
                 ? 'bg-yuzey text-metin'
                 : 'text-metin-ikincil hover:bg-yuzey hover:text-metin')
             }
           >
             <Settings className="size-4 shrink-0" aria-hidden="true" />
-            {kenarAcik && 'Ayarlar'}
+            {kenarGoster && 'Ayarlar'}
           </button>
         </div>
       </aside>
@@ -1813,20 +1913,22 @@ export default function App() {
           <div className="flex min-w-0 items-center gap-3">
             <button
               type="button"
-              onClick={() => setKenarAcik((a) => !a)}
+              onClick={() => (dar ? setCekmeceAcik((a) => !a) : setKenarAcik((a) => !a))}
               title={
-                (kenarAcik ? 'Kenar çubuğunu daralt' : 'Kenar çubuğunu genişlet') + ' (Ctrl+B)'
+                dar
+                  ? 'Menü'
+                  : (kenarAcik ? 'Kenar çubuğunu daralt' : 'Kenar çubuğunu genişlet') + ' (Ctrl+B)'
               }
-              aria-label={kenarAcik ? 'Kenar çubuğunu daralt' : 'Kenar çubuğunu genişlet'}
-              aria-expanded={kenarAcik}
+              aria-label={dar ? 'Menü' : kenarAcik ? 'Kenar çubuğunu daralt' : 'Kenar çubuğunu genişlet'}
+              aria-expanded={dar ? cekmeceAcik : kenarAcik}
               className="shrink-0 cursor-pointer rounded-kontrol border border-kenar p-1.5 text-metin-soluk transition-colors duration-[180ms] hover:border-kenar-guclu hover:text-metin"
             >
               <PanelLeft className="size-4" aria-hidden="true" />
             </button>
-            <h1 className="shrink-0 text-sm font-medium text-metin">
+            <h1 className="min-w-0 truncate text-sm font-medium text-metin">
               {gorunum === 'terminal' ? (aktifOturum?.ad ?? 'Terminaller') : GORUNUM_BASLIK[gorunum]}
             </h1>
-            {saglayici && saglayici.secili !== 'varsayilan' && (
+            {!dar && saglayici && saglayici.secili !== 'varsayilan' && (
               <button
                 type="button"
                 onClick={() => ayarlaraGit('saglayici')}
@@ -1839,15 +1941,15 @@ export default function App() {
                 )}
               </button>
             )}
-            {gorunum === 'pano' && durum && (
+            {!dar && gorunum === 'pano' && durum && (
               <span className="enstruman text-xs text-metin-soluk">
                 {durum.projeler.length} proje
               </span>
             )}
-            {gorunum === 'terminal' && aktifOturum && (
+            {!dar && gorunum === 'terminal' && aktifOturum && (
               <span className="enstruman truncate text-xs text-metin-soluk">{aktifOturum.yol}</span>
             )}
-            {gorunum === 'terminal' && aktifBaglam && (
+            {!dar && gorunum === 'terminal' && aktifBaglam && (
               <span
                 className="enstruman shrink-0 rounded-rozet border border-kenar px-2 py-0.5 text-xs text-metin-ikincil"
                 title={
@@ -2047,8 +2149,8 @@ export default function App() {
               }}
               className="flex min-w-0 flex-1 gap-1 overflow-x-auto"
             >
-              {gruplar.map((g) => {
-                const secili = g.id === aktifGrupId;
+              {seritOgeleri.map((g) => {
+                const secili = g.secili;
                 const ilk = g.uyeler[0];
                 const etiket = g.uyeler.length > 1 ? ilk.ad + ' +' + (g.uyeler.length - 1) : ilk.ad;
                 const dikkat = g.uyeler.some(
@@ -2084,9 +2186,9 @@ export default function App() {
                       id={'sekme-' + g.id}
                       aria-selected={secili}
                       aria-controls={'panel-' + g.id}
-                      onClick={() => grubaGit(g.id, ilk.id)}
+                      onClick={() => grubaGit(g.grupId, ilk.id)}
                       title={dikkat ? etiket + ' — dikkat bekliyor' : undefined}
-                      className="flex cursor-pointer items-center gap-2"
+                      className={'flex cursor-pointer items-center gap-2' + (dar ? ' min-h-8' : '')}
                     >
                       {g.uyeler.every((o) => o.servis) ? (
                         // Yalniz servis tasiyan sekme: claude yok, nokta yerine calistir isareti.
@@ -2120,9 +2222,9 @@ export default function App() {
                     </button>
                     <button
                       type="button"
-                      onClick={() => grupKapat(g.id)}
+                      onClick={() => (dar ? oturumKapat(ilk.id) : grupKapat(g.id))}
                       aria-label={etiket + ' sekmesini kapat'}
-                      className="cursor-pointer rounded text-metin-soluk transition-colors duration-[180ms] hover:text-metin"
+                      className={'cursor-pointer rounded text-metin-soluk transition-colors duration-[180ms] hover:text-metin' + (dar ? ' p-2' : '')}
                     >
                       <X className="size-3.5" aria-hidden="true" />
                     </button>
@@ -2143,7 +2245,7 @@ export default function App() {
                   Gece modunu iptal et
                 </button>
               )}
-              {aktifGrupId && (
+              {aktifGrupId && !dar && (
                 <ProjeSecici
                   projeler={siraliProjeler}
                   ikon={SplitSquareHorizontal}
@@ -2190,7 +2292,7 @@ export default function App() {
                 >
                   {g.uyeler.map((o, i) => (
                     <Fragment key={o.id}>
-                      {i > 0 && (
+                      {i > 0 && !dar && (
                         <div
                           role="separator"
                           aria-orientation="vertical"
@@ -2214,8 +2316,11 @@ export default function App() {
                         </div>
                       )}
                       <div
-                        className="flex min-w-0 flex-col"
-                        style={{ flexBasis: o.oran * 100 + '%' }}
+                        className={
+                          'flex min-w-0 flex-col' +
+                          (dar ? (o.id === gorunenUye(g.uyeler) ? ' flex-1' : ' hidden') : '')
+                        }
+                        style={dar ? undefined : { flexBasis: o.oran * 100 + '%' }}
                       >
                         {o.servis ? (
                           // Servis basligi tek bolmede de gorunur: ne calisiyor, adresi nerede,
@@ -2268,7 +2373,7 @@ export default function App() {
                               <X className="size-3.5" aria-hidden="true" />
                             </button>
                           </div>
-                        ) : g.uyeler.length > 1 && (
+                        ) : g.uyeler.length > 1 && !dar && (
                           <div
                             className={
                               'flex shrink-0 items-center justify-between gap-2 rounded-t-kontrol border-b px-2 py-1 ' +
@@ -2386,7 +2491,7 @@ export default function App() {
                             key={o.id}
                             id={o.id}
                             yol={o.yol}
-                            gorunur={g.id === aktifGrupId}
+                            gorunur={g.id === aktifGrupId && (!dar || o.id === gorunenUye(g.uyeler))}
                             devam={o.devam}
                             claudeId={o.claude}
                             servis={o.servis?.komut}
@@ -2404,6 +2509,14 @@ export default function App() {
                 </div>
               ))}
             </div>
+          )}
+          {dar && aktifOturum && (
+            <TusSeridi
+              onTus={tusGonder}
+              onGonder={(m) => void metinGonder(m)}
+              onKlavye={klavyeAc}
+              devre={aktifOturum.durumu !== 'acik'}
+            />
           )}
         </section>
       </div>

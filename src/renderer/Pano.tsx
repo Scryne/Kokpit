@@ -15,6 +15,7 @@ import {
   takvimGunFarki,
 } from './parcalar';
 import { Sure, useSimdi } from './saat';
+import { useDarEkran } from './dar';
 
 interface Props {
   durum: Durum;
@@ -69,6 +70,7 @@ export default function Pano({
   onOturumaGit,
 }: Props) {
   // Kenar cubuguyla ayni gruplar ve sira: aktif, kullanimda, arsiv.
+  const dar = useDarEkran();
   const gruplar = projeGruplari(durum.projeler);
   const projeler = durum.projeler;
   const kirliToplam = projeler.reduce((t, p) => t + (p.git?.kirli ?? 0), 0);
@@ -80,6 +82,114 @@ export default function Pano({
 
   const oturumBul = (p: Proje) => oturumlar.find((o) => o.yol === p.yol && o.durumu === 'acik' && !o.servis);
   const servisBul = (p: Proje) => oturumlar.find((o) => o.yol === p.yol && o.durumu === 'acik' && o.servis);
+
+
+  // Satir govdeleri: masaustu tablosu ve dar ekran listesi ayni parcayi kullanir.
+  const satirAdi = (p: Proje, oturum: Oturum | undefined, dikkat: boolean, son: SonOturum | undefined) => (
+    <>
+        <span className="flex items-center gap-2">
+          <span
+            className={
+              'size-1.5 shrink-0 rounded-full ' +
+              (dikkat
+                ? 'bg-dikkat ring-2 ring-dikkat/30'
+                : oturum
+                  ? 'bg-aksan'
+                  : 'bg-transparent')
+            }
+            aria-hidden="true"
+          />
+          {dikkat && <span className="sr-only">dikkat bekliyor</span>}
+          <span className="enstruman text-sm font-medium text-metin">{p.ad}</span>
+        </span>
+        {son && !oturum && (
+          <span className="mt-0.5 block pl-3.5 text-xs text-metin-soluk">
+            son oturum{' '}
+            <span className="enstruman">
+              <SonOturumGunu bitis={son.bitis} /> · {sureMetni(son.sureSn)}
+              {son.ozet && son.ozet.dosya > 0 && (
+                <>
+                  {' · '}
+                  {son.ozet.dosya} dosya +{son.ozet.arti} −{son.ozet.eksi}
+                </>
+              )}
+            </span>{' '}
+            · <BeyinKaydiRozeti kaydi={son.beyin} />
+            {son.surdurulebilir && son.claude && (
+              <>
+                {' · '}
+                <button
+                  type="button"
+                  onClick={() => onSurdur(p, son.claude!)}
+                  title="Son konuşmaya kaldığı yerden dön (claude --resume)"
+                  aria-label={p.ad + ' son konuşmasını sürdür'}
+                  className="cursor-pointer text-metin-ikincil underline decoration-kenar-guclu underline-offset-2 transition-colors duration-[180ms] hover:text-metin hover:decoration-metin-soluk"
+                >
+                  Sürdür
+                </button>
+              </>
+            )}
+          </span>
+        )}
+    </>
+  );
+  const satirEylemleri = (p: Proje, oturum: Oturum | undefined) => (
+        <span className="flex items-center justify-end gap-2">
+          {oturum ? (
+            <button
+              type="button"
+              onClick={() => onOturumaGit(oturum.id)}
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded-kontrol border border-kenar-guclu px-2.5 py-1.5 text-xs text-metin transition-colors duration-[180ms] hover:bg-yuzey-guclu"
+            >
+              <TerminalSquare className="size-3.5" aria-hidden="true" />
+              <span className="enstruman">
+                <Sure baslangic={oturum.baslangic} />
+              </span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => onBaslat(p)}
+              title={p.ad + ' klasöründe claude oturumu aç'}
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded-kontrol border border-kenar px-2.5 py-1.5 text-xs text-metin-ikincil transition-colors duration-[180ms] hover:border-kenar-guclu hover:text-metin"
+            >
+              <TerminalSquare className="size-3.5" aria-hidden="true" />
+              Aç
+            </button>
+          )}
+          {(() => {
+            // Calistir: uygulamanin kendisi (dev sunucusu). Calisiyorsa adresi gorunur.
+            const s = servisBul(p);
+            return (
+              <button
+                type="button"
+                onClick={() => (s ? onOturumaGit(s.id) : onCalistir(p))}
+                aria-label={s ? p.ad + ' çalışıyor, bölmesine git' : p.ad + ' uygulamasını çalıştır'}
+                title={s ? (s.servis?.adres ?? 'çalışıyor') + ' · bölmeye git' : 'Uygulamayı çalıştır'}
+                className={
+                  'inline-flex cursor-pointer items-center gap-1.5 rounded-kontrol border p-1.5 text-xs transition-colors duration-[180ms] ' +
+                  (s
+                    ? 'border-kenar-guclu text-metin hover:bg-yuzey-guclu'
+                    : 'border-kenar text-metin-soluk hover:border-kenar-guclu hover:text-metin')
+                }
+              >
+                <Play className="size-3.5" aria-hidden="true" />
+                {s?.servis?.adres && (
+                  <span className="enstruman pr-0.5">{s.servis.adres.replace(/^https?:\/\/(localhost|127\.0\.0\.1)/, '').replace(/\/$/, '')}</span>
+                )}
+              </button>
+            );
+          })()}
+          <button
+            type="button"
+            onClick={() => window.kokpit.klasorAc(p.yol)}
+            aria-label={p.ad + ' klasörünü aç'}
+            className="cursor-pointer rounded-kontrol border border-kenar p-1.5 text-metin-soluk transition-colors duration-[180ms] hover:border-kenar-guclu hover:text-metin"
+          >
+            <FolderOpen className="size-3.5" aria-hidden="true" />
+          </button>
+        </span>
+  );
 
   return (
     <div className="space-y-6">
@@ -135,6 +245,53 @@ export default function Pano({
       </section>
 
       {/* Proje tablosu: kart degil satir. Yogun, taranabilir, tek hizada. */}
+      {dar ? (
+        <section aria-label="Projeler" className="halka relative overflow-hidden rounded-base bg-yuzey">
+          {gruplar.map(({ grup, projeler: liste }) => (
+            <div key={grup} className="border-t border-kenar first:border-t-0">
+              <h2 className="px-4 py-1.5 text-left font-normal">
+                {grup === 'arsiv' ? (
+                  <button
+                    type="button"
+                    onClick={onArsivDegistir}
+                    aria-expanded={arsivAcik}
+                    className="etiket inline-flex min-h-8 cursor-pointer items-center gap-1.5"
+                  >
+                    <ChevronRight
+                      className={'size-3 shrink-0 ' + (arsivAcik ? 'rotate-90' : '')}
+                      aria-hidden="true"
+                    />
+                    {GRUP_BASLIK[grup]} <span className="enstruman">{liste.length}</span>
+                  </button>
+                ) : (
+                  <span className="etiket">
+                    {GRUP_BASLIK[grup]} <span className="enstruman">{liste.length}</span>
+                  </span>
+                )}
+              </h2>
+              {(grup !== 'arsiv' || arsivAcik) &&
+                liste.map((p) => {
+                  const oturum = oturumBul(p);
+                  const dikkat = oturumlar.some((o) => o.yol === p.yol && o.dikkat);
+                  return (
+                    <div key={p.ad} className="space-y-2 border-t border-kenar px-4 py-3">
+                      <div>{satirAdi(p, oturum, dikkat, sonOturumlar[p.yol])}</div>
+                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+                        <AsamaRozeti
+                          asama={p.asama}
+                          yedek={p.envanter ? envanterMetni(p.envanter).split(/\s[—(-]/)[0] : undefined}
+                        />
+                        <Ilerleme p={p} />
+                        <GitDurumu p={p} />
+                      </div>
+                      <div>{satirEylemleri(p, oturum)}</div>
+                    </div>
+                  );
+                })}
+            </div>
+          ))}
+        </section>
+      ) : (
       <section className="halka relative overflow-hidden rounded-base bg-yuzey">
         <table className="w-full text-left">
           <caption className="sr-only">Projelerin aşama, ilerleme ve git durumu</caption>
@@ -195,50 +352,7 @@ export default function Pano({
               return (
                 <tr key={p.ad} className="border-b border-kenar last:border-b-0 hover:bg-yuzey-guclu">
                   <th scope="row" className="px-4 py-3 font-normal">
-                    <span className="flex items-center gap-2">
-                      <span
-                        className={
-                          'size-1.5 shrink-0 rounded-full ' +
-                          (dikkat
-                            ? 'bg-dikkat ring-2 ring-dikkat/30'
-                            : oturum
-                              ? 'bg-aksan'
-                              : 'bg-transparent')
-                        }
-                        aria-hidden="true"
-                      />
-                      {dikkat && <span className="sr-only">dikkat bekliyor</span>}
-                      <span className="enstruman text-sm font-medium text-metin">{p.ad}</span>
-                    </span>
-                    {son && !oturum && (
-                      <span className="mt-0.5 block pl-3.5 text-xs text-metin-soluk">
-                        son oturum{' '}
-                        <span className="enstruman">
-                          <SonOturumGunu bitis={son.bitis} /> · {sureMetni(son.sureSn)}
-                          {son.ozet && son.ozet.dosya > 0 && (
-                            <>
-                              {' · '}
-                              {son.ozet.dosya} dosya +{son.ozet.arti} −{son.ozet.eksi}
-                            </>
-                          )}
-                        </span>{' '}
-                        · <BeyinKaydiRozeti kaydi={son.beyin} />
-                        {son.surdurulebilir && son.claude && (
-                          <>
-                            {' · '}
-                            <button
-                              type="button"
-                              onClick={() => onSurdur(p, son.claude!)}
-                              title="Son konuşmaya kaldığı yerden dön (claude --resume)"
-                              aria-label={p.ad + ' son konuşmasını sürdür'}
-                              className="cursor-pointer text-metin-ikincil underline decoration-kenar-guclu underline-offset-2 transition-colors duration-[180ms] hover:text-metin hover:decoration-metin-soluk"
-                            >
-                              Sürdür
-                            </button>
-                          </>
-                        )}
-                      </span>
-                    )}
+                    {satirAdi(p, oturum, dikkat, son)}
                   </th>
                   <td className="px-3 py-3">
                     <AsamaRozeti
@@ -266,61 +380,7 @@ export default function Pano({
                     <GitDurumu p={p} />
                   </td>
                   <td className="px-4 py-3">
-                    <span className="flex items-center justify-end gap-2">
-                      {oturum ? (
-                        <button
-                          type="button"
-                          onClick={() => onOturumaGit(oturum.id)}
-                          className="inline-flex cursor-pointer items-center gap-1.5 rounded-kontrol border border-kenar-guclu px-2.5 py-1.5 text-xs text-metin transition-colors duration-[180ms] hover:bg-yuzey-guclu"
-                        >
-                          <TerminalSquare className="size-3.5" aria-hidden="true" />
-                          <span className="enstruman">
-                            <Sure baslangic={oturum.baslangic} />
-                          </span>
-                        </button>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={() => onBaslat(p)}
-                          title={p.ad + ' klasöründe claude oturumu aç'}
-                          className="inline-flex cursor-pointer items-center gap-1.5 rounded-kontrol border border-kenar px-2.5 py-1.5 text-xs text-metin-ikincil transition-colors duration-[180ms] hover:border-kenar-guclu hover:text-metin"
-                        >
-                          <TerminalSquare className="size-3.5" aria-hidden="true" />
-                          Aç
-                        </button>
-                      )}
-                      {(() => {
-                        // Calistir: uygulamanin kendisi (dev sunucusu). Calisiyorsa adresi gorunur.
-                        const s = servisBul(p);
-                        return (
-                          <button
-                            type="button"
-                            onClick={() => (s ? onOturumaGit(s.id) : onCalistir(p))}
-                            aria-label={s ? p.ad + ' çalışıyor, bölmesine git' : p.ad + ' uygulamasını çalıştır'}
-                            title={s ? (s.servis?.adres ?? 'çalışıyor') + ' · bölmeye git' : 'Uygulamayı çalıştır'}
-                            className={
-                              'inline-flex cursor-pointer items-center gap-1.5 rounded-kontrol border p-1.5 text-xs transition-colors duration-[180ms] ' +
-                              (s
-                                ? 'border-kenar-guclu text-metin hover:bg-yuzey-guclu'
-                                : 'border-kenar text-metin-soluk hover:border-kenar-guclu hover:text-metin')
-                            }
-                          >
-                            <Play className="size-3.5" aria-hidden="true" />
-                            {s?.servis?.adres && (
-                              <span className="enstruman pr-0.5">{s.servis.adres.replace(/^https?:\/\/(localhost|127\.0\.0\.1)/, '').replace(/\/$/, '')}</span>
-                            )}
-                          </button>
-                        );
-                      })()}
-                      <button
-                        type="button"
-                        onClick={() => window.kokpit.klasorAc(p.yol)}
-                        aria-label={p.ad + ' klasörünü aç'}
-                        className="cursor-pointer rounded-kontrol border border-kenar p-1.5 text-metin-soluk transition-colors duration-[180ms] hover:border-kenar-guclu hover:text-metin"
-                      >
-                        <FolderOpen className="size-3.5" aria-hidden="true" />
-                      </button>
-                    </span>
+                    {satirEylemleri(p, oturum)}
                   </td>
                 </tr>
               );
@@ -329,6 +389,7 @@ export default function Pano({
           ))}
         </table>
       </section>
+      )}
 
       {/* Beyin: olcum seridiyle ayni dil, ama ayri bir blok. */}
       <section className="halka relative rounded-base bg-yuzey px-5 py-4">

@@ -9,6 +9,7 @@ import { ChevronDown, ChevronUp, X } from 'lucide-react';
 import '@xterm/xterm/css/xterm.css';
 import type { OturumDurumu, PtyBilgi, PtyYolBilgi } from './types';
 import { sunucuModu } from './kopru';
+import { darEkranMi, useDarEkran } from './dar';
 
 /** App'in bir oturuma dokunabildigi dar yuzey (kapatma onayi ve guvenli cikis). */
 export interface OturumApi {
@@ -24,6 +25,10 @@ export interface OturumApi {
    * Baglanti yoksa false.
    */
   yaz: (d: string) => boolean;
+  /** Metni yapistirir (bracketed paste, satir sonlari terminale uygun). Baglanti yoksa false. */
+  yapistir: (metin: string) => boolean;
+  /** Terminale odak verir ve (dar ekranda) sistem klavyesini ona acar. */
+  klavyeAc: () => void;
 }
 
 // Sunucu tarafi 90 sn bekliyor; ustune ag/olcum payi.
@@ -363,6 +368,26 @@ export default function TerminalOturumu({
         ws.send(JSON.stringify({ t: 'veri', d }));
         return true;
       },
+      yapistir: (metin) => {
+        const ws = wsRef.current;
+        if (!ws || ws.readyState !== WebSocket.OPEN) return false;
+        // term.paste: uygulama bracketed paste istiyorsa sarar, satir sonlarini terminale uydurur;
+        // veriyi onData uzerinden ayni WebSocket'e yollar.
+        term.paste(metin);
+        return true;
+      },
+      klavyeAc: () => {
+        const t = term.textarea;
+        if (!t) return;
+        // Dar ekranda textarea inputmode=none (dokununca klavye acilmasin); burada bilincli acilir
+        // ve odak kaybedince yine kapanir.
+        if (darEkranMi()) {
+          t.blur();
+          t.inputMode = 'text';
+          t.addEventListener('blur', () => darEkranMi() && (t.inputMode = 'none'), { once: true });
+        }
+        term.focus();
+      },
     });
 
     void (async () => {
@@ -589,6 +614,16 @@ export default function TerminalOturumu({
     // id/yol degismez; oturum bir kez kurulur ve kapatilana kadar yasar.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Dar ekran: terminale dokununca sistem klavyesi acilmasin (yazma cubugu var, cift giris olmasin).
+  // Klavye yalniz tus seridindeki "Klavye" tusuyla (klavyeAc) acilir.
+  const dar = useDarEkran();
+  useEffect(() => {
+    const t = termRef.current?.textarea;
+    if (!t) return;
+    if (dar) t.inputMode = 'none';
+    else t.removeAttribute('inputmode');
+  }, [dar]);
 
   // Yazi boyutu tum terminallerde ortak; degisince yeniden olc.
   useEffect(() => {
