@@ -1,0 +1,19 @@
+[Unit]
+Description=Kokpit PTY sunucusu (kalici terminaller)
+After=network.target
+
+[Service]
+Type=simple
+User=kaan
+WorkingDirectory=/opt/kokpit
+EnvironmentFile=/home/kaan/.kokpit/sunucu.env
+ExecStart=/home/kaan/.local/bin/node /opt/kokpit/electron/pty-server.cjs
+Restart=on-failure
+# KillMode=process: birim yeniden baslarken systemd'nin cocuk claude sureclerini
+# oldurmesini ENGELLEMEK icin degil. PTY sunucusu olunce PTY'ler zaten kapanir.
+# Amac, sunucu yeniden baslatilirken systemd'nin once yalniz ana sureci hedeflemesi;
+# boylece cikis/kapanis yolundaki servis agaci temizligi kendi kodumuzda kalir.
+KillMode=process
+
+[Install]
+WantedBy=multi-user.target

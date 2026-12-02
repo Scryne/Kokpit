@@ -1,0 +1,15 @@
+[Unit]
+Description=Kokpit bassiz sunucusu (HTTP + WebSocket)
+After=network.target kokpit-pty.service
+Wants=kokpit-pty.service
+
+[Service]
+Type=simple
+User=kaan
+WorkingDirectory=/opt/kokpit
+EnvironmentFile=/home/kaan/.kokpit/sunucu.env
+ExecStart=/home/kaan/.local/bin/node /opt/kokpit/sunucu/kokpit-sunucu.cjs
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

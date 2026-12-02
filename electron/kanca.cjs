@@ -24,6 +24,42 @@ const etkinlik = require('./etkinlik.cjs');
 const DIZIN = path.join(KOKPIT_DIZIN, 'kanca');
 const GOVDE_SINIRI = 8 * 1024 * 1024; // Write'in content'i buyuk olabilir
 const YAYIN_ARALIGI_MS = 80;
+
+// SABIT KIP (F3b): basksiz sunucu yeniden basladiginda yasayan claude sureclerinin
+// hook'lari olu porta gitmesin. Port ve token kalici; ayar dosyasi da sabit adli.
+// Bayrak yokken davranis bugunkunun aynisidir (rastgele port, surec basina token).
+const SABIT = process.env.KOKPIT_KANCA_SABIT === '1';
+const SABIT_PORT = (() => {
+  const n = Number(process.env.KOKPIT_KANCA_PORT);
+  return Number.isInteger(n) && n > 0 && n <= 65535 ? n : 7421;
+})();
+const SABIT_TOKEN_DOSYA = path.join(DIZIN, 'sunucu.json');
+const SABIT_AYAR_DOSYA = path.join(DIZIN, 'ayar-sunucu.json');
+
+/** Sabit kipte token diskte kalir (600); yoksa uretilir. Token icerigi log'a yazilmaz. */
+function sabitToken() {
+  // PTY sunucusu ayri surectir ve claude'lara KOKPIT_KANCA_TOKEN'i KENDI ortamindan
+  // gecirir. systemd ortam dosyasindaki token ile buradaki token ayni olmali; yoksa
+  // yeni acilan oturumlarin hook'lari 401 alir.
+  const ortamToken = String(process.env.KOKPIT_KANCA_TOKEN || '');
+  try {
+    const j = JSON.parse(fs.readFileSync(SABIT_TOKEN_DOSYA, 'utf8'));
+    if (j && typeof j.token === 'string' && j.token) {
+      if (!ortamToken || j.token === ortamToken) return j.token;
+    }
+  } catch {
+    /* dosya yok ya da bozuk: yeniden uret */
+  }
+  const token = ortamToken || crypto.randomBytes(32).toString('hex');
+  fs.mkdirSync(DIZIN, { recursive: true });
+  fs.writeFileSync(SABIT_TOKEN_DOSYA, JSON.stringify({ token }), { mode: 0o600 });
+  try {
+    fs.chmodSync(SABIT_TOKEN_DOSYA, 0o600);
+  } catch {
+    /* Windows'ta mode yok sayilir */
+  }
+  return token;
+}
 const OLAYLAR = ['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'PostToolUse', 'Notification', 'Stop', 'SubagentStart', 'SubagentStop', 'SessionEnd'];
 
 let sunucu = null;
@@ -192,7 +228,7 @@ function ayarDosyasiYaz(port, asil) {
   const hooks = Object.fromEntries(OLAYLAR.map((o) => [o, [{ hooks: [kanca] }]]));
   const betik = path.join(__dirname, 'durum-satiri.cjs').split(path.sep).join('/');
   const statusLine = { ...(asil || {}), type: 'command', command: 'node "' + betik + '"' };
-  const dosya = path.join(DIZIN, 'ayar-' + process.pid + '.json');
+  const dosya = SABIT ? SABIT_AYAR_DOSYA : path.join(DIZIN, 'ayar-' + process.pid + '.json');
   fs.writeFileSync(dosya, JSON.stringify({ hooks, statusLine }, null, 2));
   return dosya;
 }
@@ -201,7 +237,7 @@ function baslat(yeniDinleyiciler) {
   if (yeniDinleyiciler) dinleyiciler = { ...dinleyiciler, ...yeniDinleyiciler };
   if (hazirSozu) return hazirSozu;
   hazirSozu = new Promise((coz, red) => {
-    const token = crypto.randomBytes(32).toString('hex');
+    const token = SABIT ? sabitToken() : crypto.randomBytes(32).toString('hex');
     sunucu = http.createServer((req, res) => {
       istek(req, res).catch((e) => {
         log('kanca istek hatasi: ' + e.message);
@@ -212,16 +248,17 @@ function baslat(yeniDinleyiciler) {
       log('FAIL kanca sunucusu: ' + e.message);
       red(e);
     });
-    sunucu.listen(0, '127.0.0.1', () => {
-      const port = sunucu.address().port;
+    const port = SABIT ? SABIT_PORT : 0;
+    sunucu.listen(port, '127.0.0.1', () => {
+      const gercekPort = sunucu.address().port;
       const asil = asilDurumSatiri();
-      bilgi = { port, token, ayarDosyasi: null, asilDurumSatiri: asil ? asil.command : null };
+      bilgi = { port: gercekPort, token, ayarDosyasi: null, asilDurumSatiri: asil ? asil.command : null };
       try {
-        bilgi.ayarDosyasi = ayarDosyasiYaz(port, asil);
+        bilgi.ayarDosyasi = ayarDosyasiYaz(gercekPort, asil);
       } catch (e) {
         log('FAIL kanca ayar dosyasi yazilamadi: ' + e.message);
       }
-      log('kanca sunucusu hazir port=' + port + ' ayar=' + bilgi.ayarDosyasi);
+      log('kanca sunucusu hazir port=' + gercekPort + ' ayar=' + bilgi.ayarDosyasi + (SABIT ? ' (sabit)' : ''));
       coz(bilgi);
     });
   });
@@ -261,7 +298,9 @@ function durdur() {
       /* zaten kapali */
     }
   }
-  if (bilgi && bilgi.ayarDosyasi) {
+  // Sabit kipte ayar dosyasi SILINMEZ: yasayan claude sureclerinin hook'lari yeni sunucu
+  // acilinca ayni dosyayi gormeye devam eder.
+  if (!SABIT && bilgi && bilgi.ayarDosyasi) {
     try {
       fs.unlinkSync(bilgi.ayarDosyasi);
     } catch {

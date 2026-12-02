@@ -27,6 +27,8 @@
     "test:cekirdek": "node scripts/test-cekirdek.cjs",
     "test:night": "node scripts/test-night.cjs",
     "test:night-guard": "node scripts/test-night-guard.cjs",
+    "test:sunucu": "node scripts/test-sunucu.cjs",
+    "sunucu": "node sunucu/kokpit-sunucu.cjs",
     "e2e:kanca": "node scripts/e2e-kanca.cjs"
   },
   "dependencies": {
