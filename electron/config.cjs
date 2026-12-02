@@ -26,7 +26,8 @@ module.exports = {
   VAULT,
   KOKPIT_DIZIN,
   DURUM_SCRIPT: path.join(VAULT, '.claude', 'scripts', 'durum.py'),
-  PYTHON: process.env.KOKPIT_PYTHON || 'python',
+  // Windows'ta "python" (py baslatici kurulumlari), Windows disinda "python3".
+  PYTHON: process.env.KOKPIT_PYTHON || (process.platform === 'win32' ? 'python' : 'python3'),
   DEV_PORT,
   DEV_URL: 'http://localhost:' + DEV_PORT,
   LOG_DOSYA: path.join(KOKPIT_DIZIN, 'kokpit.log'),

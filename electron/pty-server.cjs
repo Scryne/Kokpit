@@ -14,7 +14,7 @@ const path = require('path');
 const fs = require('fs');
 const os = require('os');
 const crypto = require('crypto');
-const { spawnSync, execFile } = require('child_process');
+const platform = require('./platform.cjs');
 const { adresBul } = require('./adres.cjs');
 
 const TOKEN = process.env.KOKPIT_PTY_TOKEN || '';
@@ -33,39 +33,7 @@ if (!TOKEN) {
   process.exit(2);
 }
 
-// KURAL: Windows yollari path.resolve ile uretilir, string literal yazilmaz.
-const KABUK = path.resolve(process.env.ComSpec || 'C:/WINDOWS/system32/cmd.exe');
-const POWERSHELL_5 = path.resolve(
-  path.join(process.env.SystemRoot || 'C:/WINDOWS', 'System32/WindowsPowerShell/v1.0/powershell.exe')
-);
-
-/**
- * pwsh 7 varsa ONCELIKLI. Sebep: Scryne'in PowerShell profili
- * `Documents/PowerShell/profile.ps1` yolunda ve orayi yalnizca pwsh 7 okuyor.
- * powershell.exe 5.1 `Documents/WindowsPowerShell/` bakiyor -> Kokpit'in kendi
- * terminallerinde `durum` ve `kokpit` komutlari tanimsiz kaliyordu.
- *
- * Tespit PATH uzerinden yapilir, dosya varligiyla DEGIL: WindowsApps altindaki
- * pwsh.exe bir uygulama-yurutme takma adi (sifir baytlik reparse point) ve
- * fs.existsSync onun icin yanlis negatif donuyor.
- */
-function pwshBul() {
-  try {
-    const r = spawnSync('where', ['pwsh.exe'], { encoding: 'utf8', windowsHide: true });
-    if (r.status !== 0) return null;
-    // Not: satir ayirici kacis dizisi yerine kod noktasiyla yaziliyor.
-    const SATIR_SONU = String.fromCharCode(10);
-    const ilk = String(r.stdout || '')
-      .split(SATIR_SONU)
-      .map((x) => x.trim())
-      .filter(Boolean)[0];
-    return ilk ? path.resolve(ilk) : null;
-  } catch {
-    return null;
-  }
-}
-
-const POWERSHELL = pwshBul() ?? POWERSHELL_5;
+// Kabuk/pwsh secimi ve cocuk surec islemleri platform.cjs'te (isletim sistemine bagli).
 
 /**
  * Ebeveyn Claude oturumunun izlerini temizle.
@@ -130,29 +98,9 @@ function tokenGecerli(gelen) {
 
 const uyu = (ms) => new Promise((r) => setTimeout(r, ms));
 
-/**
- * Kabugun dogrudan cocuklarinin adlari. Sorgu basarisiz olursa `null` ("bilinmiyor") doner,
- * ASLA bos liste degil: bos liste "calisan bir sey yok" demek ve kapatma onayini atlatir.
- * 2026-09-29'a kadar hata -> [] idi (fail-open): soguk pwsh + CIM zaman asimini gecince
- * claude sorusuz kapatilabiliyordu.
- */
+/** Kabugun dogrudan cocuklarinin adlari; kural ve gerekce platform.cocukAdlari'nda. */
 function cocukAdlari(pid) {
-  return new Promise((coz) => {
-    execFile(
-      POWERSHELL,
-      ['-NoProfile', '-NonInteractive', '-Command',
-       '(Get-CimInstance Win32_Process -Filter "ParentProcessId=' + pid + '").Name'],
-      { timeout: 6000, windowsHide: true },
-      (hata, stdout) => {
-        if (hata) {
-          log('cocuk sorgusu basarisiz pid=' + pid + ': ' + String(hata.message).split(/\r?\n/)[0]);
-          coz(null);
-          return;
-        }
-        coz(String(stdout).split(/\r?\n/).map((x) => x.trim()).filter(Boolean));
-      }
-    );
-  });
+  return platform.cocukAdlari(pid, log);
 }
 
 /**
@@ -174,24 +122,18 @@ const CIKIS_BEKLEME_MS = 90_000;
  * taskkill /T kabugun torunlarini da alir. Senkron: cikis yolunda da calisabilsin.
  */
 const servisler = new Set(); // canli servis kabuklarinin pid'leri
-/** true: agac olduruldu. Basarisizsa cagiran p.kill()'e duser. */
+/** true: agac olduruldu. Basarisizsa cagiran p.kill()'e duser. Govde: platform.agaciOldur. */
 function agaciOldur(pid) {
-  try {
-    const r = spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true, timeout: 8000, encoding: 'utf8' });
-    log('servis agaci olduruldu pid=' + pid + ' kod=' + r.status);
-    return r.status === 0;
-  } catch (e) {
-    log('servis agaci oldurulemedi pid=' + pid + ': ' + e.message);
-    return false;
-  }
+  return platform.agaciOldur(pid, log);
 }
 /**
  * Bolme kapanisi icin ASENKRON surum: taskkill ~1 sn surer ve senkron hali sunucunun olay
  * dongusunu durdurup o arada TUM terminallerin ciktisini donduruyordu. Basarisizsa `yedek`
  * (p.kill) calisir. Cikis yolunda senkron olan kalir: surec cikmadan bitmeli.
+ * Govde: platform.agaciOldurAsenkron; kume bakimi ve sonuc log'u burada kalir.
  */
 function agaciOldurAsenkron(pid, yedek) {
-  execFile('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true, timeout: 8000 }, (hata) => {
+  platform.agaciOldurAsenkron(pid, log, (hata) => {
     servisler.delete(pid);
     log('servis agaci olduruldu pid=' + pid + ' kod=' + (hata ? hata.code ?? 'hata' : 0));
     if (hata) yedek();
@@ -294,14 +236,14 @@ wss.on('connection', (ws, istek) => {
         gonder({ t: 'hata', mesaj: 'Geçersiz çalıştırma komutu' });
         return;
       }
-      const dosya = claudeIle || testKabugu || servisKomutu ? POWERSHELL : KABUK;
-      const argumanlar = servisKomutu
-        ? ['-NoLogo', ...(testKabugu ? ['-NoProfile'] : []), '-NoExit', '-Command', servisKomutu]
-        : claudeIle
-          ? ['-NoLogo', '-NoExit', '-Command', claudeKomutu]
-          : testKabugu
-            ? ['-NoLogo', '-NoProfile']
-            : [];
+      // Kabuk secimi isletim sistemine bagli: platform.cjs. Windows'ta claude/test/servis
+      // pwsh, duz kabuk ComSpec; Windows disinda /bin/bash (claude ve servis bitince kabuk kalir).
+      const tur = servisKomutu ? 'servis' : claudeIle ? 'claude' : 'duz';
+      const { dosya, argumanlar } = platform.kabukSec({
+        tur,
+        komut: servisKomutu || claudeKomutu,
+        testKabugu,
+      });
 
       // Model saglayicisi (yalniz claude komutlu oturumlar; KOKPIT_TEST_KABUK seam'i dahil).
       // ORTAM mutate edilmez: temiz kopya uzerine once sil, sonra ekle. Duz kabuk ve servis

@@ -11,8 +11,6 @@
 //   bitti     — Stop geldi: tur tamam, sira kullanicida
 //   kapandi   — SessionEnd
 
-const path = require('path');
-
 const SON_OLAY_SINIRI = 30;
 const ALT_AJAN_ZAMAN_ASIMI = 15 * 60 * 1000;
 
@@ -39,7 +37,11 @@ function kisalt(metin, n) {
 }
 
 function dosyaAdi(yol) {
-  return yol ? path.win32.basename(String(yol)) : '';
+  if (!yol) return '';
+  const s = String(yol);
+  // Girdi Windows (\) ya da POSIX (/) yolu olabilir; ikisini de ayirir.
+  // Windows'ta path.win32.basename ile ayni sonucu verir (surucu oneki korunur).
+  return s.slice(Math.max(s.lastIndexOf('/'), s.lastIndexOf('\\')) + 1);
 }
 
 /** Aracin "neye" dokundugu, tek kisa ifade. Bilinmeyen arac bos doner, ad yeter. */

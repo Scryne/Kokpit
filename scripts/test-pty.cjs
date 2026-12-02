@@ -13,6 +13,7 @@ const path = require('path');
 const crypto = require('crypto');
 
 const KOK = path.join(__dirname, '..');
+const WINDOWS = process.platform === 'win32';
 const WebSocket = require(path.join(KOK, 'node_modules', 'ws'));
 const SUNUCU = path.join(KOK, 'electron', 'pty-server.cjs');
 const TOKEN = crypto.randomBytes(32).toString('hex');
@@ -79,7 +80,13 @@ cocuk.stdout.on('data', async (d) => {
   const bekle = (ms) => new Promise((r) => setTimeout(r, ms));
   await bekle(2000);
   kontrol('PTY acildi (pid geldi)', pid !== null);
-  kontrol('cwd dogru uygulandi', /Kokpit/.test(ekran));
+  // Linux'ta bash'in varsayilan istemi cwd'yi her zaman gostermez: acikca sorulur.
+  // Windows'ta pwsh istemi zaten yolu tasir; test orada eskisi gibi kalir.
+  if (!WINDOWS) {
+    ws.send(JSON.stringify({ t: 'veri', d: 'pwd\r' }));
+    await bekle(1000);
+  }
+  kontrol('cwd dogru uygulandi', WINDOWS ? /Kokpit/.test(ekran) : ekran.includes(KOK));
 
   ws.send(JSON.stringify({ t: 'veri', d: 'echo MERHABA-PROTOKOL\r' }));
   await bekle(1500);
@@ -87,7 +94,12 @@ cocuk.stdout.on('data', async (d) => {
 
   ws.send(JSON.stringify({ t: 'boyut', cols: 120, rows: 40 }));
   await bekle(600);
-  ws.send(JSON.stringify({ t: 'veri', d: 'echo COLS=%COLUMNS%\rpowershell -NoProfile -Command "$Host.UI.RawUI.WindowSize.Width"\r' }));
+  if (WINDOWS) {
+    ws.send(JSON.stringify({ t: 'veri', d: 'echo COLS=%COLUMNS%\rpowershell -NoProfile -Command "$Host.UI.RawUI.WindowSize.Width"\r' }));
+  } else {
+    // COLUMNS bash'te ortama yazilmaz; stty gercek PTY boyunu "satir sutun" basar.
+    ws.send(JSON.stringify({ t: 'veri', d: 'stty size\r' }));
+  }
   await bekle(3000);
   kontrol('resize PTY"ye gecti (120)', /120/.test(ekran));
 
@@ -105,12 +117,14 @@ cocuk.stdout.on('data', async (d) => {
       ws.on('message', dinle);
       setTimeout(() => r(null), 20000);
     });
-  ws.send(JSON.stringify({ t: 'veri', d: 'ping -n 60 127.0.0.1 > NUL\r' }));
+  // Uzun suren cocuk: Windows'ta ping, POSIX'te sleep. Ikisi de kabugun dogrudan cocugu;
+  // Ctrl+C ile yalniz cocuk olur, kabuk ayakta kalir (Windows'taki davranisin aynisi).
+  ws.send(JSON.stringify({ t: 'veri', d: WINDOWS ? 'ping -n 60 127.0.0.1 > NUL\r' : 'sleep 60\r' }));
   await bekle(1500);
   let bekleyen = cevap('cocuklar', 1);
   ws.send(JSON.stringify({ t: 'cocuk', n: 1 }));
   const c1 = await bekleyen;
-  kontrol('cocuk sorgusu calisan sureci gordu (ping)', !!c1 && Array.isArray(c1.adlar) && c1.adlar.some((a) => /ping/i.test(a)));
+  kontrol('cocuk sorgusu calisan sureci gordu (ping/sleep)', !!c1 && Array.isArray(c1.adlar) && c1.adlar.some((a) => /ping|sleep/i.test(a)));
   bekleyen = cevap('cikis', 2);
   ws.send(JSON.stringify({ t: 'cik', n: 2 }));
   const c2 = await bekleyen;
@@ -142,7 +156,9 @@ cocuk.stdout.on('data', async (d) => {
         // Torun konsoldan KOPUK (detached): ConPTY kapaninca konsola bagli surecler zaten olur, p.kill()
         // onlari da goturur (mutasyon testi 2026-10-04: yalniz-kabuk mutasyonu kacti). Hayalet port
         // konsoldan kopmus surectir; agac oldurmenin gerekcesi bu.
-        "const torun = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', detached: true, windowsHide: true }); torun.unref();",
+        // POSIX'te detached YOK: orada agac, kabugun surec grubuyla oldurulur; detached:true
+        // setsid ile yeni grup acip testin dogruladigi seyi kacar hale getirirdi.
+        "const torun = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', detached: process.platform === 'win32', windowsHide: true }); torun.unref();",
         "const s = http.createServer((q, r) => r.end('ok')).listen(0, '127.0.0.1', () => {",
         "  const port = s.address().port;",
         "  fs.writeFileSync(" + JSON.stringify(pidDosyasi) + ", JSON.stringify({ ana: process.pid, torun: torun.pid, port }));",
@@ -250,14 +266,21 @@ cocuk.stdout.on('data', async (d) => {
     });
 
     // Degerler ayri satirlarda yazilir; marker parcali kurulur ki komutun EKO satiri
-    // gercek cikti sanilmasin (echo icinde "BASE=" bitisik gecmez).
+    // gercek cikti sanilmasin (ekoda "BASE=" bitisik gecmez).
     const envKomutu = () =>
-      'Write-Output ("BA"+"SE="+$env:ANTHROPIC_BASE_URL);' +
-      'Write-Output ("TO"+"K="+$env:ANTHROPIC_AUTH_TOKEN);' +
-      'Write-Output ("MO"+"DEL="+$env:ANTHROPIC_MODEL);' +
-      'Write-Output ("BA"+"G="+$env:CLAUDE_CODE_AUTO_COMPACT_WINDOW);' +
-      'Write-Output ("OT"+"U="+$env:KOKPIT_OTURUM);' +
-      'Write-Output ("KOKPIT"+"ENV-BITTI")';
+      WINDOWS
+        ? 'Write-Output ("BA"+"SE="+$env:ANTHROPIC_BASE_URL);' +
+          'Write-Output ("TO"+"K="+$env:ANTHROPIC_AUTH_TOKEN);' +
+          'Write-Output ("MO"+"DEL="+$env:ANTHROPIC_MODEL);' +
+          'Write-Output ("BA"+"G="+$env:CLAUDE_CODE_AUTO_COMPACT_WINDOW);' +
+          'Write-Output ("OT"+"U="+$env:KOKPIT_OTURUM);' +
+          'Write-Output ("KOKPIT"+"ENV-BITTI")'
+        : 'printf \'%s\\n\' "BA""SE=$ANTHROPIC_BASE_URL";' +
+          'printf \'%s\\n\' "TO""K=$ANTHROPIC_AUTH_TOKEN";' +
+          'printf \'%s\\n\' "MO""DEL=$ANTHROPIC_MODEL";' +
+          'printf \'%s\\n\' "BA""G=$CLAUDE_CODE_AUTO_COMPACT_WINDOW";' +
+          'printf \'%s\\n\' "OT""U=$KOKPIT_OTURUM";' +
+          'printf \'%s\\n\' "KOKPIT""ENV-BITTI"';
     const deger = (ekran, ad) => {
       // ANSI kacislari satir basina yapisabiliyor; marker komutta parcali yazildigi icin
       // ("BA"+"SE=") eko satiri bu desenle eslesmez.
